@@ -7,6 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.145.0] — 2026-10-25
+
+**thClaws on an AI Server box keeps your data on the box.** On a DGX Spark or Station running AI Server, documents and recordings are processed by the box's own services and are never sent to the cloud, and the box's RAG engine is available to the agent with no setup.
+
+### Added
+
+- **AI Server services are found automatically.** thClaws reads the box's discovery document for its document service, speech recognition, RAG engine and studios, and uses the ones that are running.
+- **The box's RAG engine is ready to use.** When AI Server's RAG engine is running, the agent can search and read the documents in your namespaces through it (`search_knowledge`, `read_document`, `list_sources`).
+- **WatchVideo accepts audio-only files.** A phone recording of a meeting (mp3, m4a, wav) returns its transcript instead of failing.
+
+### Fixed
+
+- **Documents and audio stay on an AI Server box.** File conversion, OCR, previews and WatchVideo transcription used to fall back to the thClaws cloud whenever a cloud login was present. On a box they now use its local services, and otherwise stop with an explanation (`THCLAWS_ALLOW_CLOUD_RENDER=1` / `THCLAWS_ALLOW_CLOUD_ASR=1` opt back in).
+- **KMS search in downloaded builds.** Release builds now include the BM25 search index (with Thai matching) that other builds already had; `KmsSearch` no longer falls back to a plain pattern search.
+- **AI buttons in agent-built UI tabs work.** The custom-tab event payloads are now documented and the starter templates read them correctly, so a tab's "ask AI" button shows the answer instead of nothing.
+
+### Changed
+
+- **Clearer note for gateway-routed `auto` models.** When AI Server chooses the model, the message explains why your thinking level is not sent and how to pin a model.
+
+## [0.144.0] — 2026-10-23
+
+**Craft and edit Office documents through the agent, with Thai text handled properly.** Word, Excel and PowerPoint apps now run as engine-managed tools, the agent replies in your language for the whole conversation, and Files previews render Office documents as PDFs instead of dropping tables and charts.
+
+### Added
+
+- **Office documents over MCP.** GridCraft, WordCraft and DeckCraft run as engine-managed servers so spreadsheets, documents and decks can be created and edited, with a Thai fixup applied on save.
+- **Office-apps skill.** One kind of digit per file, no made-up names or numbers, explicit column widths with right-aligned number headers, and single-page-wide printing.
+- **Stable OpenCode sessions.** The OpenCode integration sends a consistent `x-opencode-session` to stop 400 `MissingSessionID` errors ([#228](https://github.com/thClaws/thClaws/issues/228)).
+
+### Fixed
+
+- **Thai DOCX tables and line breaks.** Cell margins are added so tone marks and upper vowels clear the borders, and Thai runs are tagged `th-TH` complex script so Word for Mac breaks lines at words.
+- **PDF exports carry document fixes.** A file saved in Word or Deck is reloaded before export so the PDF includes the corrections.
+- **The Thai fixup runs only on real edits.** Tools that merely open or read a file no longer trigger the fixup.
+- **Replies stay in your language.** The system prompt keeps the model answering in the user's language for the whole conversation ([#227](https://github.com/thClaws/thClaws/issues/227)).
+
+### Changed
+
+- **Files preview renders Office documents as PDFs.** `.docx` and `.xlsx` previews are rendered like `.pptx` rather than extracted as text, so Word tables and charts are kept.
+
+## [0.143.0] — 2026-10-22
+
+**Office documents, honest usage numbers, and a tidier model catalogue.** DocConvert and PdfRead now work in hosted workspaces with OCR proofreading, usage books side calls and stopped turns against a single token definition, and models Alibaba no longer serves are hidden.
+
+### Added
+
+- **Office documents in hosted workspaces.** DocConvert and PdfRead run through the document service with automatic OCR — the model proofreads tesseract against every page image — plus xlsx/read fixes.
+
+### Fixed
+
+- **Thai DOCX documents render correctly.** Sarabun sits at the Latin size, headings use real heading styles, and bullets render instead of dropping.
+- **XlsxEdit writes formulas.** A value starting with `=` is stored as a formula rather than literal text.
+- **PPTX preview and PDF glyphs.** PPTX preview works under a workspace host, and PdfCreate substitutes symbols its fonts lack.
+- **Private marketplace listings stay current.** The private catalogue is refetched before install-by-name and listings, so the organisation's latest entries are offered.
+- **Publishing to the web reports progress.** The files tool now says publishing is running and where the link will land.
+
+### Changed
+
+- **Usage accounting unified.** Side calls, stopped turns and per-session cost are booked, and every place shares one token definition so session and totals views agree.
+- **Model catalogue and pricing refreshed.** Models Alibaba no longer serves, realtime-only rows and unpriced entries are hidden; DashScope's qwen-vl-ocr joins the catalogue; and implicit-cache hits are priced at the provider's bill rates.
+
+## [0.142.0] — 2026-10-20
+
+**`--serve` fixes and tighter Enterprise install controls.** Messages typed while the agent works are no longer stranded, pasted images work in the browser, Browse picks a working folder, and an org policy can now lock out local MCP servers.
+
+### Added
+
+- **Enterprise: private marketplace.** With `policies.marketplace` (EE desktops) or `THCLAWS_INSTALL_SOURCE=marketplace` (hosted workspaces), skills, plugins, subagents and MCP servers install only by name from the organisation's own catalogue; URL, path and `/mcp add` installs are refused, and an unreachable catalogue offers nothing. The catalogue and its downloads carry the cloud sign-in token, sent only to the marketplace's own host.
+
+### Fixed
+
+- **Messages typed during a turn are always answered.** A message sent while the agent was working stayed "QUEUED" for good when the turn ended without another tool call. It is now sent as the next message.
+- **Pasting an image works in `--serve`.** The chat used to hang; the image now goes to the agent like in the desktop app.
+- **Reconnecting clears a stale "working" state**, and pressing Stop on an idle agent no longer leaves the chat waiting.
+- **Permanent provider errors are not retried.** A 400/401/403/404 answer used to be retried three times before you saw it; 408 and 429 still retry.
+- **Qwen thinking at High no longer fails on DashScope.** The thinking budget is kept below the model's output cap.
+- **Plugin allow-list: an `@` in a URL's path or query no longer passes as the allowed host.** `https://evil.example/x@allowed.host/skill.zip` matched `allowed.host` while the download went to evil.example.
+- **Browse works in `--serve`.** The working-directory picker's Browse button sent a request only the desktop window answers, so in a browser it did nothing. `--serve` now opens a folder browser in the page: walk the host's folders, go up or home, and pick one. The desktop app keeps its native dialog, and multi-user servers refuse to list folders.
+
+### Changed
+
+- **Enterprise: `allow_external_mcp: false` now refuses local (stdio) MCP servers** wherever they come from — `/mcp add`, the marketplace, a plugin or a hand-edited `mcp.json` — and HTTP servers must match `allowed_hosts`. The check runs when a server is saved and again when it starts. Skill and plugin downloads re-check every redirect against the list.
+- **Model catalogue and Appendix A refreshed.** Provider test fixtures that leaked into a vendor's model list are no longer offered as models.
+- **Dependencies:** `quinn-proto` updated to 0.11.19 (RUSTSEC-2026-0338/0339/0340/0342); frontend `source-map-js` and `brace-expansion` bumped.
+
 ## [0.141.0] — 2026-10-10
 
 **A release about consent and boundaries.** Approvals — for spawned commands, symlinked writes, shares, and served workspaces — now land where the settings say they should, and a handful of server-side stumbles got fixed.
