@@ -913,6 +913,10 @@ async fn main() {
     thclaws_core::audit::init();
 
     let cli = Cli::parse();
+    #[cfg(feature = "gui")]
+    if cli.serve {
+        thclaws_core::bots::supervisor::take_handover_from_stdin();
+    }
 
     // clap's `requires = "serve"` does not fire for a flag: `--serve` has an
     // implicit `false` default, which counts as present. Without this check
@@ -1041,6 +1045,7 @@ async fn main() {
         {
             if let Ok(cwd) = std::env::current_dir() {
                 use thclaws_core::bots::migrate::AutoOutcome;
+                thclaws_core::util::wait_for_reexec_parent(std::time::Duration::from_secs(15));
                 match thclaws_core::bots::migrate::auto_migrate_if_v2(&cwd) {
                     AutoOutcome::Migrated(report, moves_git) => {
                         eprintln!("\x1b[36m[thclaws] This workspace can now hold more than one agent.\x1b[0m");
@@ -1059,6 +1064,9 @@ async fn main() {
                     ),
                     AutoOutcome::Failed(e) => eprintln!(
                         "\x1b[33m[thclaws] could not upgrade this workspace ({e}) — opening it as it is\x1b[0m"
+                    ),
+                    AutoOutcome::GaveUp(n, e) => eprintln!(
+                        "\x1b[33m[thclaws] this workspace's upgrade failed {n} times ({e}) — not retrying; close thClaws and run `thclaws bots migrate` here\x1b[0m"
                     ),
                     AutoOutcome::AlreadyV3 => {}
                     AutoOutcome::NotV2 => match thclaws_core::bots::migrate::mint_if_fresh(&cwd) {
@@ -1199,18 +1207,18 @@ async fn main() {
     // servers that need to reach the user's authenticated LLM provider
     // (e.g. thclaws-gamedev-mcp's HTTP-transport server forwarding game
     // AI moves). Binds 127.0.0.1:18443 by default (override with
-    // $THCLAWS_LOOPBACK_PORT) with `THCLAWS_API_TOKEN=disable-auth` so
-    // the out-of-process server doesn't need to discover a per-launch
-    // token. Skipped under `--print` (short-lived runs don't host MCP
-    // widgets) and `--serve` (that path already mounts /v1 on the
-    // user's chosen bind; a parallel loopback would double-bind on
-    // operators who pick 18443 for serve, and serve users know their
-    // own URL already). Bind failures are logged + ignored — MCP-Apps
-    // widgets that don't need the bridge keep working without it.
+    // $THCLAWS_LOOPBACK_PORT) behind a per-launch bearer, exported as
+    // `THCLAWS_API_TOKEN` + `THCLAWS_LOOPBACK_URL` before anything below
+    // spawns a child (MCP servers, the v3 host's agents), and written to
+    // `~/.config/<app>/loopback.json` for clients we did not spawn. Not
+    // started under `allow_serve: false`. Skipped under `--print`
+    // (short-lived runs don't host MCP widgets) and `--serve` (that path
+    // already mounts /v1 on the user's chosen bind). Failures are logged
+    // + ignored — MCP-Apps widgets that don't need the bridge keep working.
     if !cli.print && !cli.serve {
         if let Err(e) = thclaws_core::api_v1::spawn_loopback().await {
             eprintln!(
-                "\x1b[33m[api_v1] loopback listener failed to bind: {e} — out-of-process MCP-Apps tools relying on the /v1 bridge (e.g. GamedevAiMove) won't be reachable; set THCLAWS_LOOPBACK_PORT to pick a free port\x1b[0m"
+                "\x1b[33m[api_v1] loopback listener not started: {e} — out-of-process MCP-Apps tools relying on the /v1 bridge (e.g. GamedevAiMove) won't be reachable; set THCLAWS_LOOPBACK_PORT if the port is taken\x1b[0m"
             );
         }
     }
@@ -1411,10 +1419,9 @@ async fn main() {
                     }
                 };
                 let token = thclaws_core::bots::supervisor::mint_token();
-                // Read by the host when it authenticates, and inherited by
-                // every child — which re-mints its own, so this never becomes
-                // a child's.
-                std::env::set_var("THCLAWS_SERVE_TOKEN", &token);
+                // In-process, not the env: a child inherits the env at exec,
+                // where any same-user process can read it back.
+                thclaws_core::api_v1::guard::set_serve_token(Some(token.clone()));
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let default_bot = thclaws_core::bots::BotsConfig::load(&cwd)
                     .ok()
@@ -1666,9 +1673,16 @@ async fn run_bots_subcommand(cmd: BotsCmd) -> i32 {
                         migrate::Status::Migrate => println!(
                             "layout     v2 (single agent) — `thclaws bots migrate` moves it to v3"
                         ),
-                        migrate::Status::Resume(phase) => println!(
-                            "layout     MIGRATION INTERRUPTED at '{phase:?}' — re-run `thclaws bots migrate` to finish it"
-                        ),
+                        migrate::Status::Resume(phase) => {
+                            println!(
+                                "layout     MIGRATION INTERRUPTED at '{phase:?}' — re-run `thclaws bots migrate` to finish it"
+                            );
+                            if let Some((n, e)) = migrate::stuck_migration(&ws) {
+                                println!(
+                                    "attempts   {n} failed, last: {e} — opening the workspace no longer retries it"
+                                );
+                            }
+                        }
                     }
                     match thclaws_core::bots::BotsConfig::load(&ws) {
                         Ok(cfg) => {

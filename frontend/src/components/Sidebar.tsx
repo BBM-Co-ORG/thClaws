@@ -15,9 +15,54 @@ function sessionLabel(session: SessionInfo): string {
 }
 
 type QuotaPeriod = { used_credits: number; limit_credits: number | null };
-type OrgQuota = { month: QuotaPeriod; day?: QuotaPeriod | null };
+type PlanWindow = { used_pct: number | null; resets_at: string | null };
+/** EE quota mode carries `month`/`day` credits; thclaws.cloud plan mode
+ *  carries `windows` (% of a 5-hour and a 7-day window). */
+type OrgQuota = {
+  month?: QuotaPeriod | null;
+  day?: QuotaPeriod | null;
+  plan?: { label: string } | null;
+  unlimited?: boolean;
+  warn_pct?: number;
+  windows?: { "5h": PlanWindow; "7d": PlanWindow };
+};
 
 const fmtCredits = (n: number) => Math.round(n).toLocaleString("en-US");
+
+/// Plan usage as two thin bars that move after every turn — the user sees
+/// a big model eat the window and picks a lighter one on their own.
+function PlanBars({ q }: { q: OrgQuota }) {
+  if (!q.windows || q.unlimited) return null;
+  if (!q.plan) {
+    return (
+      <div className="ml-3 mt-1" style={{ fontSize: "10px", color: "var(--warning, #d19a66)" }}>
+        No thClaws plan — choose one on thclaws.cloud
+      </div>
+    );
+  }
+  const warn = q.warn_pct ?? 80;
+  return (
+    <div className="ml-3 mt-1" style={{ fontSize: "10px", color: "var(--text-secondary)" }}>
+      {(["5h", "7d"] as const).map((k) => {
+        const w = q.windows![k];
+        const pct = Math.min(100, w.used_pct ?? 0);
+        const color = pct >= 100 ? "var(--danger, #e06c75)" : pct >= warn ? "var(--warning, #d19a66)" : "var(--accent)";
+        const reset = w.resets_at ? `resets ${new Date(w.resets_at).toLocaleString()}` : "starts on next use";
+        return (
+          <div key={k} title={`${k === "5h" ? "5-hour" : "7-day"} limit · ${pct}% used · ${reset}`} style={{ marginTop: 3 }}>
+            <div className="flex justify-between">
+              <span>{k === "5h" ? "5 hr" : "7 days"}</span>
+              <span style={{ color }}>{pct}%</span>
+            </div>
+            <div style={{ height: 3, borderRadius: 2, background: "var(--bg-tertiary)", overflow: "hidden" }}>
+              <div style={{ width: `${pct}%`, height: "100%", background: color }} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 function quotaLine(p: QuotaPeriod | null | undefined, label: string): string {
   if (!p) return `no limit ${label}`;
@@ -169,10 +214,20 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
       send({ type: "cloud_quota" });
     }
   }, [branding.org_cloud_url, providerReady]);
+  // A thclaws.cloud plan's windows move with every model call, from any
+  // device: ask on start and every minute (the engine answers null when not
+  // signed in, without a network call), and after each turn (below).
+  useEffect(() => {
+    send({ type: "cloud_quota" });
+    const t = setInterval(() => {
+      if (document.visibilityState === "visible") send({ type: "cloud_quota" });
+    }, 60_000);
+    return () => clearInterval(t);
+  }, []);
   // Inline model picker dropdown anchored to the Provider section.
   // null means closed; opens on click of the active model row. #49.
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  // Thinking level 0-3, null = auto (provider default). Mirrors
+  // Thinking level 0-5, null = auto (provider default). Mirrors
   // `/thinking`; the engine broadcasts `thinking_update` after either
   // path persists, so this never drifts from the shell.
   const [thinkingLevel, setThinkingLevel] = useState<number | null>(null);
@@ -246,7 +301,7 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
       } else if (msg.type === "cloud_quota_result") {
         setOrgQuota((msg.quota as OrgQuota | null) ?? null);
       } else if (msg.type === "chat_done") {
-        if (orgCloudUrlRef.current) send({ type: "cloud_quota" });
+        send({ type: "cloud_quota" });
       } else if (msg.type === "cloud_whoami_result") {
         setOrgAccount(typeof msg.email === "string" ? (msg.email as string) : null);
       } else if (msg.type === "cloud_sign_out_result") {
@@ -537,7 +592,8 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
               </button>
             </div>
           )}
-          {providerReady && branding.org_cloud_url && orgQuota && (
+          {orgQuota?.windows && <PlanBars q={orgQuota} />}
+          {providerReady && branding.org_cloud_url && orgQuota?.month && (
             <div
               className="ml-3 mt-1"
               style={{ fontSize: "10px", color: "var(--text-secondary)" }}
@@ -1387,7 +1443,9 @@ const THINKING_LEVELS: { level: number | null; label: string; hint: string }[] =
   { level: 0, label: "0", hint: "off — fastest, no reasoning" },
   { level: 1, label: "1", hint: "low" },
   { level: 2, label: "2", hint: "medium" },
-  { level: 3, label: "3", hint: "high — deepest reasoning" },
+  { level: 3, label: "3", hint: "high" },
+  { level: 4, label: "4", hint: "xhigh — where the model offers it, else high" },
+  { level: 5, label: "5", hint: "max — the deepest this model offers" },
 ];
 
 /// Thinking level pills under the model chip. Same knob as `/thinking`,
@@ -1404,7 +1462,7 @@ function ThinkingSelector({
     <div
       className="ml-3 mt-1 flex items-center gap-1"
       style={{ fontSize: "10px", color: "var(--text-secondary)" }}
-      title="Thinking level — how much the model reasons before answering (also: /thinking 0-3)"
+      title="Thinking level — how much the model reasons before answering (also: /thinking 0-5)"
     >
       <span style={{ opacity: 0.7 }}>think</span>
       {THINKING_LEVELS.map((opt) => {

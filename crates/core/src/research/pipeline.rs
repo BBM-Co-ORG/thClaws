@@ -320,19 +320,21 @@ pub async fn run_with_tools(
         let sources_owned = sources.clone();
         let cancel_owned = cancel.clone();
         let timeout = config.llm_timeout;
-        page_futures.push(tokio::spawn(async move {
-            llm_calls::write_research_page(llm_calls::PageRequest {
-                provider: provider_ref.as_ref(),
-                model: &model_owned,
-                query: &query_owned,
-                this_page: &page_owned,
-                all_pages: &plan_owned,
-                sources: &sources_owned,
-                timeout,
-                cancel: &cancel_owned,
-            })
-            .await
-        }));
+        page_futures.push(tokio::spawn(crate::workdir::Scope::capture().run(
+            async move {
+                llm_calls::write_research_page(llm_calls::PageRequest {
+                    provider: provider_ref.as_ref(),
+                    model: &model_owned,
+                    query: &query_owned,
+                    this_page: &page_owned,
+                    all_pages: &plan_owned,
+                    sources: &sources_owned,
+                    timeout,
+                    cancel: &cancel_owned,
+                })
+                .await
+            },
+        )));
     }
     let mut bodies: Vec<(usize, String)> = Vec::with_capacity(plan.len());
     for (idx, fut) in page_futures.into_iter().enumerate() {

@@ -192,18 +192,18 @@ fn strip_wrapping_quotes(s: &str) -> &str {
     }
 }
 
-/// Whether the installed shell `shell_id` declares `perm` in its
-/// manifest. Used to enforce the `model.read` / `model.write` flags on
-/// the `gui_shell_model_*` arms (a shell can't switch the app model
-/// without explicitly asking for it).
+/// Whether the installed shell `shell_id` holds `perm`: declared in its
+/// manifest, and not a project shell from an untrusted folder. Used to
+/// enforce the `model.read` / `model.write` flags on the
+/// `gui_shell_model_*` arms (a shell can't switch the app model without
+/// explicitly asking for it).
 fn shell_has_permission(shell_id: &str, perm: &str) -> bool {
     if shell_id.is_empty() {
         return false;
     }
     crate::gui_shell::ShellRegistry::new()
-        .resolve(shell_id)
-        .map(|s| s.manifest().permissions.iter().any(|p| p == perm))
-        .unwrap_or(false)
+        .granted_permissions(shell_id)
+        .is_some_and(|perms| perms.iter().any(|p| p == perm))
 }
 
 /// Serialize a session's messages into the flat `{role, text}` shape a
@@ -440,15 +440,58 @@ fn shell_reply(request_id: u64, body: serde_json::Value) -> String {
 /// `tools.invoke:<tool>` permission — then only the declared tools (or
 /// the `tools.invoke:*` wildcard) are allowed. A shell that declares NO
 /// `tools.invoke:*` permission runs in legacy/unfettered mode (built-in
-/// \+ hand-installed dev shells that predate the scheme), and an
-/// unresolvable shell id is left unchanged too — so this is additive and
-/// never breaks existing shells. Marketplace shells are pushed to declare
-/// at publish time, not here.
-fn shell_tool_invoke_allowed(shell_id: &str, tool_name: &str) -> bool {
-    let Some(shell) = crate::gui_shell::ShellRegistry::new().resolve(shell_id) else {
-        return true; // unknown shell → legacy behaviour, unchanged
+/// and hand-installed dev shells that predate the scheme). An unresolvable
+/// shell id is refused, and the org's `deny_tools` applies to every shell.
+fn shell_tool_invoke_allowed(shell_id: &str, tool_name: &str) -> std::result::Result<(), String> {
+    let perms = if shell_id.is_empty() {
+        None
+    } else {
+        let registry = crate::gui_shell::ShellRegistry::new();
+        match registry.resolve(shell_id) {
+            // Holding nothing would read as legacy/unfettered below.
+            Some(s) if !registry.holds_manifest_grants(&s) => {
+                return Err(untrusted_shell_message(shell_id));
+            }
+            s => s.map(|s| s.manifest().permissions.clone()),
+        }
     };
-    tool_allowed_by_perms(&shell.manifest().permissions, tool_name)
+    shell_tool_invoke_check(
+        shell_id,
+        perms.as_deref(),
+        &crate::policy::denied_tools(),
+        tool_name,
+    )
+}
+
+fn untrusted_shell_message(shell_id: &str) -> String {
+    format!(
+        "GUI shell '{shell_id}' comes with this project folder, which isn't trusted; \
+         trust the folder to let it act"
+    )
+}
+
+/// Pure gate for `gui_shell_tool_invoke`: the org's `deny_tools` first
+/// (same rule as the agent loop), then an installed shell's manifest. An
+/// unknown or missing shell id is refused — it is client-supplied.
+fn shell_tool_invoke_check(
+    shell_id: &str,
+    shell_perms: Option<&[String]>,
+    denied: &[String],
+    tool_name: &str,
+) -> std::result::Result<(), String> {
+    if !crate::policy::tool_allowed_in(denied, tool_name) {
+        return Err(crate::policy::tool_denied_message(tool_name));
+    }
+    let Some(perms) = shell_perms else {
+        return Err(format!("unknown GUI shell '{shell_id}'"));
+    };
+    if !tool_allowed_by_perms(perms, tool_name) {
+        return Err(format!(
+            "tool '{tool_name}' not in this shell's manifest permissions \
+             (declare \"tools.invoke:{tool_name}\" to allow it)"
+        ));
+    }
+    Ok(())
 }
 
 /// Decode a base64 blob, write it into `<base>/_uploads/<unique>`, and
@@ -472,8 +515,8 @@ fn shell_upload_into(
     }
     let dir = crate::uploads::ensure_uploads_dir(base)
         .map_err(|e| format!("cannot use uploads dir: {e}"))?;
-    let dest = crate::uploads::unique_path(&dir, name);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("write {}: {e}", dest.display()))?;
+    let dest = crate::uploads::write_unique(&dir, name, &bytes)
+        .map_err(|e| format!("write {}: {e}", dir.join(name).display()))?;
     let rel = dest
         .strip_prefix(base)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -828,8 +871,250 @@ fn effective_cloud_url() -> String {
     crate::cloud::resolve_cloud_url(None, cfg.cloud.as_ref())
 }
 
+/// Sandbox check for an IPC arm that mutates a file. Multiuser uses
+/// `check_write` so a member can't rewrite `.thclaws/` (settings, hooks)
+/// through the Files tab any more than through the Write tool; single-user
+/// keeps `check`, as before.
+fn ipc_check_mut(path: &str) -> crate::error::Result<std::path::PathBuf> {
+    if crate::workdir::is_multiuser() {
+        crate::sandbox::Sandbox::check_write_approved(path)
+    } else {
+        crate::sandbox::Sandbox::check(path)
+    }
+}
+
+/// Multiuser: Folder instructions are the member's own `AGENTS.md`; the
+/// pod-global (`~/.config`) scope has no owner among members.
+fn ipc_instructions_path(scope: &str) -> Option<std::path::PathBuf> {
+    if !crate::workdir::is_multiuser() {
+        return crate::instructions::instructions_path(scope);
+    }
+    match scope {
+        "global" => None,
+        _ => Some(crate::workdir::current_workdir().join("AGENTS.md")),
+    }
+}
+
+const SHARED_SHELL_REFUSAL: &str =
+    "The shell tab isn't available in shared workspaces — a pod shell can read every member's folder.";
+const SHARED_SETTING_REFUSAL: &str =
+    "This setting is shared by every member of this workspace and can't be changed from here.";
+const SHARED_INSTALL_REFUSAL: &str =
+    "Installing plugins or skills isn't available in shared workspaces — an install can start programs outside your folder.";
+
+/// C2: IPC arms that act on pod-global state (a shell, secrets, settings,
+/// the owner's connectors) and so must not run for one member of a
+/// multiuser pod.
+fn multiuser_refusal(ty: &str) -> Option<&'static str> {
+    match ty {
+        "pty_open" | "pty_input" | "pty_resize" | "pty_close" | "shell_tab_enabled_set" => {
+            Some(SHARED_SHELL_REFUSAL)
+        }
+        "api_key_set"
+        | "api_key_clear"
+        | "secrets_backend_set"
+        | "endpoint_set"
+        | "endpoint_clear"
+        | "gateway_settings_set"
+        | "cloud_config_set"
+        | "cloud_sign_out"
+        | "cloud_browser_login"
+        | "remote_agent_set"
+        | "agent_config_set"
+        | "agent_unbind"
+        | "agent_save"
+        | "team_enabled_set"
+        | "media_tools_enabled_set"
+        | "hal_enabled_set"
+        | "sensitive_enabled_set"
+        | "browser_enabled_set"
+        | "openrouter_free_only_set"
+        | "fusion_config_set"
+        | "line_pair"
+        | "line_disconnect"
+        | "telegram_connect"
+        | "telegram_disconnect"
+        | "telegram_pairing_approve"
+        | "telegram_pairing_reject"
+        | "messenger_pair"
+        | "messenger_disconnect"
+        | "phone_home_connect"
+        | "phone_home_disconnect"
+        | "phone_home_pair"
+        | "gui_shell_key_set"
+        | "gui_shell_mode_set"
+        | "gui_shell_set_default"
+        | "workspace_trust"
+        | "workspace_trust_apply" => Some(SHARED_SETTING_REFUSAL),
+        "gui_shell_plugin_install" | "gui_shell_skill_install" => Some(SHARED_INSTALL_REFUSAL),
+        _ => None,
+    }
+}
+
+const NON_BROWSER_SHELL_REFUSAL: &str =
+    "The shell tab opens only from a browser tab or the desktop window.";
+
+/// #3: what a WebSocket client that is not a browser may not do — open a
+/// shell outside the Bash sandbox, or turn the shell tab on.
+pub(crate) fn browser_only_refusal(ty: &str) -> Option<&'static str> {
+    match ty {
+        "pty_open" | "pty_input" | "pty_resize" | "pty_close" | "shell_tab_enabled_set" => {
+            Some(NON_BROWSER_SHELL_REFUSAL)
+        }
+        "workspace_trust" => Some(NON_BROWSER_TRUST_REFUSAL),
+        _ => None,
+    }
+}
+
+const NON_BROWSER_TRUST_REFUSAL: &str =
+    "A folder is trusted only from a browser tab or the desktop window.";
+
+/// Whether a desktop IPC message came from the window's own page rather than
+/// an iframe in it. wry passes the sending frame's URL: the app is served at
+/// the root, a gui-shell under `/gui-shell/`, a srcdoc frame as `about:`.
+pub(crate) fn is_top_frame_uri(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let path = rest
+        .find('/')
+        .map(|i| &rest[i..])
+        .unwrap_or("/")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    matches!(scheme, "thclaws" | "http" | "https") && matches!(path, "/" | "" | "/index.html")
+}
+
+/// Frames only the user may send, never a page inside the window.
+pub(crate) fn top_frame_only(ty: &str) -> bool {
+    ty == "workspace_trust"
+}
+
+/// Read once per process (Bash confinement) or per window open (the
+/// default tab), so trusting doesn't change them live.
+const TRUST_RESTART_KEYS: &[&str] = &[
+    "bash.sandbox",
+    "bash.sandbox_write_paths",
+    "guiShell.tabDefault",
+];
+
+/// `{"type":"workspace_trust_status",…}`: what trusting `dir` would enable.
+pub(crate) fn trust_status_frame(dir: &std::path::Path) -> Value {
+    let shells = crate::gui_shell::registry::project_shells_with_permissions(dir);
+    serde_json::json!({
+        "type": "workspace_trust_status",
+        "path": dir.to_string_lossy(),
+        "withheld": crate::config::trust::withheld(dir, shells),
+    })
+}
+
+/// Trust `dir`, have the worker apply it, and tell the page.
+pub(crate) fn trust_and_apply(ctx: &IpcContext, dir: &std::path::Path) {
+    let (ok, frame) = trust_workspace(dir);
+    if ok {
+        let _ = ctx.shared.input_tx.send(ShellInput::FolderTrusted);
+    }
+    (ctx.dispatch)(frame.to_string());
+    (ctx.dispatch)(trust_status_frame(dir).to_string());
+}
+
+/// Text for the desktop's native trust dialog.
+pub(crate) fn trust_prompt_text(dir: &std::path::Path) -> String {
+    let shells = crate::gui_shell::registry::project_shells_with_permissions(dir);
+    let items: Vec<String> = crate::config::trust::withheld(dir, shells)
+        .map(|w| w.items)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| match i.detail {
+            Some(d) => format!("{} ({d})", i.key),
+            None => i.key,
+        })
+        .collect();
+    let mut text = format!("ไว้ใจโฟลเดอร์ {}?", dir.display());
+    if !items.is_empty() {
+        text.push_str(&format!("\n\nจะเปิดใช้: {}", items.join(", ")));
+    }
+    text
+}
+
+/// `workspace_trust_result` for a trust the user declined.
+pub(crate) fn trust_declined_frame() -> String {
+    serde_json::json!({ "type": "workspace_trust_result", "ok": false, "declined": true })
+        .to_string()
+}
+
+/// Trust `dir` for the `workspace_trust` frame. The caller has already
+/// checked the frame came from the user; the bool is whether it took.
+pub(crate) fn trust_workspace(dir: &std::path::Path) -> (bool, Value) {
+    let fail = |e: String| {
+        let frame =
+            serde_json::json!({ "type": "workspace_trust_result", "ok": false, "error": e });
+        (false, frame)
+    };
+    if crate::workdir::is_multiuser() {
+        return fail(SHARED_SETTING_REFUSAL.into());
+    }
+    if crate::config::trust::hosted() {
+        return fail("This runtime already trusts its workspace.".into());
+    }
+    let shells = crate::gui_shell::registry::project_shells_with_permissions(dir);
+    let restart: Vec<String> = crate::config::trust::withheld(dir, shells)
+        .map(|w| w.items)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.key)
+        .filter(|k| TRUST_RESTART_KEYS.contains(&k.as_str()))
+        .collect();
+    match crate::config::trust::trust_folder(dir) {
+        Ok(()) => (
+            true,
+            serde_json::json!({
+                "type": "workspace_trust_result",
+                "ok": true,
+                "path": dir.to_string_lossy(),
+                "restart_needed": restart,
+            }),
+        ),
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+pub(crate) fn refusal_frame(ty: &str, msg: &Value, reason: &str) -> String {
+    multiuser_refusal_frame(ty, msg, reason)
+}
+
+fn multiuser_refusal_frame(ty: &str, msg: &Value, reason: &str) -> String {
+    match ty {
+        "pty_open" => {
+            serde_json::json!({ "type": "pty_open_result", "ok": false, "error": reason })
+        }
+        "shell_tab_enabled_set" => serde_json::json!({
+            "type": "shell_tab_enabled_result", "enabled": false, "ok": false, "error": reason,
+        }),
+        t if t.starts_with("gui_shell_") => {
+            let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            return shell_reply(id, serde_json::json!({ "error": reason }));
+        }
+        _ => serde_json::json!({ "type": "ipc_refused", "request": ty, "error": reason }),
+    }
+    .to_string()
+}
+
 pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
     let ty = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if crate::workdir::is_multiuser() {
+        if let Some(reason) = multiuser_refusal(ty) {
+            (ctx.dispatch)(multiuser_refusal_frame(ty, &msg, reason));
+            return true;
+        }
+        if ty == "shell_tab_enabled_get" {
+            (ctx.dispatch)(
+                serde_json::json!({ "type": "shell_tab_enabled", "enabled": false }).to_string(),
+            );
+            return true;
+        }
+    }
     let target = msg
         .get("session_id")
         .and_then(Value::as_str)
@@ -1007,6 +1292,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             // Every ready, not once: BotShell remounts App per bot and a
             // frame sent before the new App subscribes is lost.
             (ctx.dispatch)(crate::branding::payload().to_string());
+            (ctx.dispatch)(crate::confine::status_frame().to_string());
             // Same for a pending approval: the WS connect replays it once,
             // before the remounted App's modal subscribes, and the turn then
             // waits forever. The modal drops ids it already holds.
@@ -1044,6 +1330,38 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
 
         "branding_get" => {
             (ctx.dispatch)(crate::branding::payload().to_string());
+        }
+
+        "workspace_trust_status" => {
+            let dir = std::env::current_dir().unwrap_or_default();
+            (ctx.dispatch)(trust_status_frame(&dir).to_string());
+        }
+
+        // The desktop window trusts only behind a native dialog (gui.rs),
+        // which script in the webview can't press; it never reaches here.
+        "workspace_trust" if !ctx.is_serve_mode => {
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "workspace_trust_result", "ok": false,
+                    "error": "The desktop window trusts a folder through its own dialog.",
+                })
+                .to_string(),
+            );
+        }
+        "workspace_trust" => {
+            trust_and_apply(ctx, &std::env::current_dir().unwrap_or_default());
+        }
+
+        // The desktop window trusted this agent's folder itself (host mode);
+        // apply it here. Applies only what the trust store now allows.
+        "workspace_trust_apply" => {
+            let _ = ctx.shared.input_tx.send(ShellInput::FolderTrusted);
+            let dir = std::env::current_dir().unwrap_or_default();
+            (ctx.dispatch)(trust_status_frame(&dir).to_string());
+        }
+
+        "confinement_status" => {
+            (ctx.dispatch)(crate::confine::status_frame().to_string());
         }
 
         "approval_response" => {
@@ -1130,6 +1448,19 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .get("sessionId")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            if !shell_has_permission(shell_id, "agent.run") {
+                (ctx.dispatch)(
+                    serde_json::json!({
+                        "type": "gui_shell_event",
+                        "sessionId": session_id,
+                        "replyTo": request_id,
+                        "error": "permission 'agent.run' not declared",
+                    })
+                    .to_string(),
+                );
+                return true;
+            }
             if !prompt.is_empty() {
                 // `isolated: true` (from `streamTurn(prompt, {isolated:true})`)
                 // runs the turn on a throwaway child agent with empty history
@@ -1759,6 +2090,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     _ => None,
                 };
                 match parsed {
+                    Some(m) if crate::policy::permission_mode_refusal(m).is_some() => {
+                        serde_json::json!({ "error": crate::policy::permission_mode_refusal(m) })
+                    }
                     Some(m) => {
                         crate::permissions::set_current_mode_and_broadcast(m);
                         serde_json::json!({ "result": { "mode": mode } })
@@ -2659,6 +2993,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let dispatch = ctx.dispatch.clone();
             let approver = ctx.approver.clone();
             let inline_session = session_id.clone();
+            let scope = crate::workdir::Scope::capture();
             std::thread::spawn(move || {
                 let outcome: std::result::Result<String, String> = (|| {
                     if tool_name.is_empty() {
@@ -2666,12 +3001,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     }
                     // dev-plan/39 Tier 3: enforce the manifest tool allowlist
                     // (no-op for shells that don't declare tools.invoke:*).
-                    if !shell_tool_invoke_allowed(&shell_id, &tool_name) {
-                        return Err(format!(
-                            "tool '{tool_name}' not in this shell's manifest permissions \
-                             (declare \"tools.invoke:{tool_name}\" to allow it)"
-                        ));
-                    }
+                    shell_tool_invoke_allowed(&shell_id, &tool_name)?;
                     let mut registry = crate::tools::ToolRegistry::with_builtins();
                     if media_enabled {
                         registry.register(Arc::new(crate::tools::TextToImageTool));
@@ -2694,7 +3024,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         .enable_all()
                         .build()
                         .map_err(|e| format!("tokio runtime build: {e}"))?;
-                    rt.block_on(async {
+                    rt.block_on(scope.run(async {
                         if tool.requires_approval(&args) {
                             let decision = if prefer_inline {
                                 // Inline path: dispatch an approval_request
@@ -2738,7 +3068,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             }
                         }
                         tool.call(args).await.map_err(|e| e.to_string())
-                    })
+                    }))
                 })();
                 let reply = match outcome {
                     Ok(output) => serde_json::json!({
@@ -2991,8 +3321,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
             let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
             let perms = crate::gui_shell::ShellRegistry::new()
-                .resolve(shell_id)
-                .map(|s| s.manifest().permissions.clone())
+                .granted_permissions(shell_id)
                 .unwrap_or_default();
             (ctx.dispatch)(
                 serde_json::json!({
@@ -4429,7 +4758,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "get_cwd" => {
             // dev-plan/61: the folder the user's files are in, which for an
             // agent under a workspace host is the workspace, not its own folder.
-            let cwd = crate::workdir::workspace_root()
+            let cwd = crate::workdir::current_workdir()
                 .to_string_lossy()
                 .to_string();
             // Serve mode: cwd is fixed (cloud runner template mounts
@@ -4556,7 +4885,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .unwrap_or("folder");
-            let path = crate::instructions::instructions_path(scope);
+            let path = ipc_instructions_path(scope);
             let content = path
                 .as_ref()
                 .and_then(|p| std::fs::read_to_string(p).ok())
@@ -4576,7 +4905,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("folder");
             let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error, path) = match crate::instructions::instructions_path(scope) {
+            let (ok, error, path) = match ipc_instructions_path(scope) {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -6352,13 +6681,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             if is_url {
                 // No sandbox check: a URL is not a path, and the fetch
                 // is the engine's own, the same one `/kms ingest` uses.
-                tokio::spawn(async move {
+                tokio::spawn(crate::workdir::Scope::capture().run(async move {
                     let out = match crate::kms::ingest_url(&kref, &raw_path, None, force).await {
                         Ok(r) => IngestOutcome::from(r),
                         Err(e) => IngestOutcome::failed(e.to_string()),
                     };
                     job.finish(out);
-                });
+                }));
                 return true;
             }
 
@@ -6394,13 +6723,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .map(|e| e.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
             if is_pdf {
-                tokio::spawn(async move {
+                tokio::spawn(crate::workdir::Scope::capture().run(async move {
                     let out = match crate::kms::ingest_pdf(&kref, &path, None, force, None).await {
                         Ok(r) => IngestOutcome::from(r),
                         Err(e) => IngestOutcome::failed(e.to_string()),
                     };
                     job.finish(out);
-                });
+                }));
                 return true;
             }
 
@@ -6634,14 +6963,14 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     format!("{text} ({page_title})")
                 };
                 let dispatch = ctx.dispatch.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::workdir::Scope::capture().run(async move {
                     match crate::research::start(query, rcfg, provider, model, None).await {
                         Ok(id) => dispatch(
                             serde_json::json!({"type": "research_focus", "id": id}).to_string(),
                         ),
                         Err(e) => eprintln!("[kms_create_page] research failed to start: {e}"),
                     }
-                });
+                }));
                 started = true;
                 Ok(())
             })();
@@ -7213,8 +7542,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .get("show_hidden")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let resolved = crate::sandbox::Sandbox::check(&raw_path)
-                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+            let resolved = crate::sandbox::Sandbox::check(&raw_path).unwrap_or_else(|_| {
+                if crate::workdir::is_multiuser() {
+                    crate::workdir::current_workdir()
+                } else {
+                    std::env::current_dir().unwrap_or_default()
+                }
+            });
             if let Ok(entries) = std::fs::read_dir(&resolved) {
                 let mut items: Vec<serde_json::Value> = entries
                     .flatten()
@@ -7383,7 +7717,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         // host the agent runs in its own folder, but
                         // /file-asset serves from the root, so slides cached
                         // under the agent folder 404'd.
-                        let workspace = crate::workdir::workspace_root();
+                        let workspace = crate::workdir::current_workdir();
                         let deck = path.clone();
                         let raw = raw_path.to_string();
                         let mode_s = mode.to_string();
@@ -7675,8 +8009,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "file_write" => {
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     if let Some(parent) = path.parent() {
                         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -7722,22 +8055,21 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             };
             let dispatch = ctx.dispatch.clone();
             let (src, dst) = (raw_path.to_string(), out_raw.clone());
-            tokio::spawn(async move {
+            let scope = crate::workdir::scoped_root();
+            tokio::spawn(crate::workdir::rescope(scope, async move {
                 let mut ocr = false;
-                let (ok, error): (bool, Option<String>) = match (
-                    crate::sandbox::Sandbox::check(&src),
-                    crate::sandbox::Sandbox::check(&dst),
-                ) {
-                    (Ok(src_path), Ok(dst_path)) => {
-                        if dst_path.exists() {
-                            (false, Some(format!("{dst} already exists")))
-                        } else {
-                            // Never the consent-gated uploads: the consent for
-                            // those lives in `Tool::requires_approval`, which an
-                            // IPC arm never passes through (dev-plan/66). Only an
-                            // EE install's own document service may OCR a scan
-                            // from here (dev-plan/69).
-                            match crate::tools::pdf_read::markdown_text(&src_path).await {
+                let (ok, error): (bool, Option<String>) =
+                    match (crate::sandbox::Sandbox::check(&src), ipc_check_mut(&dst)) {
+                        (Ok(src_path), Ok(dst_path)) => {
+                            if dst_path.exists() {
+                                (false, Some(format!("{dst} already exists")))
+                            } else {
+                                // Never the consent-gated uploads: the consent for
+                                // those lives in `Tool::requires_approval`, which an
+                                // IPC arm never passes through (dev-plan/66). Only an
+                                // EE install's own document service may OCR a scan
+                                // from here (dev-plan/69).
+                                match crate::tools::pdf_read::markdown_text(&src_path).await {
                                 Err(e) => (false, Some(e.to_string())),
                                 Ok(text) if text.trim().is_empty() => (
                                     false,
@@ -7757,10 +8089,10 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                     }
                                 }
                             }
+                            }
                         }
-                    }
-                    (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
-                };
+                        (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
+                    };
                 dispatch(
                     serde_json::json!({
                         "type": "pdf_to_markdown_result",
@@ -7768,7 +8100,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     })
                     .to_string(),
                 );
-            });
+            }));
         }
 
         // "Convert to…" from the Files tab: the same conversion as the
@@ -7805,7 +8137,8 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     .to_string(),
                 );
             } else {
-                tokio::spawn(async move {
+                let scope = crate::workdir::scoped_root();
+                tokio::spawn(crate::workdir::rescope(scope, async move {
                     let (ok, out, error) =
                         match crate::tools::doc_convert::convert_file(&raw_path, &to, None).await {
                             Ok(done) => (true, Some(done.out.display().to_string()), None),
@@ -7818,7 +8151,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         })
                         .to_string(),
                     );
-                });
+                }));
             }
         }
 
@@ -7902,8 +8235,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "file_delete" => {
             let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     if !path.exists() {
                         (false, Some("path no longer exists".into()))
@@ -7940,27 +8272,25 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
             let from_raw = msg.get("from").and_then(|v| v.as_str()).unwrap_or("");
             let to_raw = msg.get("to").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match (
-                crate::sandbox::Sandbox::check(from_raw),
-                crate::sandbox::Sandbox::check(to_raw),
-            ) {
-                (Ok(from), Ok(to)) => {
-                    if !from.exists() {
-                        (false, Some("source no longer exists".into()))
-                    } else if to.exists() {
-                        (
-                            false,
-                            Some("a file or folder with that name already exists".into()),
-                        )
-                    } else {
-                        match std::fs::rename(&from, &to) {
-                            Ok(()) => (true, None),
-                            Err(e) => (false, Some(format!("rename: {e}"))),
+            let (ok, error): (bool, Option<String>) =
+                match (ipc_check_mut(from_raw), ipc_check_mut(to_raw)) {
+                    (Ok(from), Ok(to)) => {
+                        if !from.exists() {
+                            (false, Some("source no longer exists".into()))
+                        } else if to.exists() {
+                            (
+                                false,
+                                Some("a file or folder with that name already exists".into()),
+                            )
+                        } else {
+                            match std::fs::rename(&from, &to) {
+                                Ok(()) => (true, None),
+                                Err(e) => (false, Some(format!("rename: {e}"))),
+                            }
                         }
                     }
-                }
-                (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
-            };
+                    (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
+                };
             (ctx.dispatch)(
                 serde_json::json!({
                     "type": "file_rename_result",
@@ -7977,8 +8307,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // Sandbox-checked; refuses to clobber an existing path.
         "file_mkdir" => {
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     if path.exists() {
                         (
@@ -8010,8 +8339,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // `create_new` (atomic exists-check).
         "file_create" => {
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     let parent_made = match path.parent() {
                         Some(parent) => std::fs::create_dir_all(parent)
@@ -8675,6 +9003,148 @@ mod tests {
         let wild = vec!["tools.invoke:*".to_string()];
         assert!(tool_allowed_by_perms(&wild, "Bash"));
         assert!(tool_allowed_by_perms(&wild, "AnythingElse"));
+    }
+
+    /// H3: a shell id the registry can't resolve is client-supplied and
+    /// refused, not treated as a legacy shell.
+    #[test]
+    fn gui_shell_invoke_unknown_shell_id_denied() {
+        assert!(shell_tool_invoke_check("no-such-shell", None, &[], "Read").is_err());
+        assert!(shell_tool_invoke_check("", None, &[], "Read").is_err());
+        assert!(shell_tool_invoke_allowed("definitely-not-a-shell-7f3a", "Read").is_err());
+        assert!(shell_tool_invoke_allowed("", "Read").is_err());
+        let legacy: Vec<String> = vec![];
+        assert!(shell_tool_invoke_check("media-studio", Some(&legacy), &[], "Read").is_ok());
+    }
+
+    /// H3: the org's deny_tools applies on the gui-shell path like in the
+    /// agent loop — even for a shell whose manifest grants every tool.
+    #[test]
+    fn gui_shell_invoke_policy_denied_tool_denied() {
+        let denied = vec!["Bash".to_string()];
+        let wild = vec!["tools.invoke:*".to_string()];
+        let legacy: Vec<String> = vec![];
+        for perms in [&wild, &legacy] {
+            let err = shell_tool_invoke_check("s", Some(perms), &denied, "Bash").unwrap_err();
+            assert!(err.contains("organisation"), "{err}");
+            assert!(shell_tool_invoke_check("s", Some(perms), &denied, "bash").is_err());
+            assert!(shell_tool_invoke_check("s", Some(perms), &denied, "Read").is_ok());
+        }
+    }
+
+    #[test]
+    fn only_the_window_page_counts_as_the_top_frame() {
+        for uri in [
+            "thclaws://localhost/",
+            "thclaws://localhost",
+            "http://thclaws.localhost/",
+            "thclaws://localhost/index.html?x=1",
+        ] {
+            assert!(is_top_frame_uri(uri), "{uri}");
+        }
+        for uri in [
+            "thclaws://localhost/gui-shell/studio/index.html",
+            "thclaws://localhost/file-asset/x.html",
+            "about:srcdoc",
+            "about:blank",
+            "",
+        ] {
+            assert!(!is_top_frame_uri(uri), "{uri}");
+        }
+        assert!(top_frame_only("workspace_trust"));
+        assert!(browser_only_refusal("workspace_trust").is_some());
+    }
+
+    /// A gui-shell's frames reach the backend as `gui_shell_<type>`, so the
+    /// nearest it gets is an arm that doesn't exist.
+    #[test]
+    fn a_shell_frame_cannot_trust_the_folder() {
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let ctx = stub_ctx(shared, dispatched.clone());
+        handle_ipc(
+            serde_json::json!({"type": "gui_shell_workspace_trust", "shellId": "x", "id": 1}),
+            &ctx,
+        );
+        assert!(input_rx.try_recv().is_err());
+        assert!(!dispatched
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f.contains("workspace_trust_result")));
+    }
+
+    /// The desktop's trust goes through gui.rs's native dialog; the shared
+    /// dispatch must not offer a way around it.
+    #[test]
+    fn desktop_ipc_never_trusts_without_the_native_dialog() {
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = stub_ctx(shared, dispatched.clone());
+        ctx.is_serve_mode = false;
+        assert!(handle_ipc(
+            serde_json::json!({"type": "workspace_trust"}),
+            &ctx
+        ));
+        assert!(input_rx.try_recv().is_err());
+        let frames = dispatched.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains(r#""ok":false"#), "{frames:?}");
+    }
+
+    #[test]
+    fn multiuser_refuses_to_trust_a_folder() {
+        crate::workdir::set_multiuser(true);
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let ctx = stub_ctx(shared, dispatched.clone());
+        for ty in ["workspace_trust", "workspace_trust_apply"] {
+            handle_ipc(serde_json::json!({ "type": ty }), &ctx);
+        }
+        let (ok, _) = trust_workspace(std::path::Path::new("/nonexistent"));
+        crate::workdir::set_multiuser(false);
+        assert!(!ok);
+        assert!(input_rx.try_recv().is_err(), "nothing reached the worker");
+        let frames = dispatched.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(
+            frames.iter().all(|f| f.contains("ipc_refused")),
+            "{frames:?}"
+        );
+    }
+
+    /// C2: pod-global arms are refused for a multiuser member; file arms
+    /// are not (they run under the member's scoped root instead).
+    #[test]
+    fn multiuser_refuses_shell_and_global_setters() {
+        for ty in [
+            "pty_open",
+            "pty_input",
+            "shell_tab_enabled_set",
+            "api_key_set",
+            "gui_shell_mode_set",
+            "gui_shell_plugin_install",
+            "gui_shell_skill_install",
+        ] {
+            assert!(multiuser_refusal(ty).is_some(), "{ty}");
+        }
+        for ty in [
+            "file_read",
+            "file_write",
+            "file_list",
+            "shell_input",
+            "model_set",
+        ] {
+            assert!(multiuser_refusal(ty).is_none(), "{ty}");
+        }
+        let frame: Value = serde_json::from_str(&multiuser_refusal_frame(
+            "pty_open",
+            &serde_json::json!({}),
+            SHARED_SHELL_REFUSAL,
+        ))
+        .unwrap();
+        assert_eq!(frame["type"], "pty_open_result");
+        assert_eq!(frame["ok"], false);
     }
 
     /// dev-plan/39 Tier 3: the `gui_shell_approval_respond` IPC arm

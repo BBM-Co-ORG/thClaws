@@ -15,8 +15,14 @@
 //!   where `bwrap` is AppArmor-blocked) — the engine re-execs itself as a hidden
 //!   `__confine` helper that installs a write-confinement ruleset then `exec`s
 //!   `sh -c`. Falls back to `bubblewrap`, then unconfined.
-//! - **Other / can't enforce:** passthrough (logged once) — never a hard fail.
-//!   A confiner is probed at runtime (binary/ABI present ≠ usable).
+//! - **Other / can't enforce:** passthrough (logged once) on a desktop; a
+//!   refused command in a multiuser worker. Whether the confiner enforces is
+//!   decided once by a probe run of `true` under the real policy, never from
+//!   a user command's output.
+//! - `<workspace>/.thclaws/` is write-denied like it is for the file tools
+//!   (Seatbelt, bwrap). Landlock has no deny rule, so on a Landlock host the
+//!   workspace-trust fingerprint in `config::trust` is what stops a Bash edit
+//!   of `settings.json` from taking effect.
 //!
 //! Modes (settings.json `bash.sandbox`): `workspace` (**default** — workspace +
 //! tmp + package-manager caches), `strict` (workspace + tmp only), or `off`.
@@ -43,6 +49,16 @@ impl ConfineMode {
             _ => Self::Off,
         }
     }
+    /// A shared workspace never runs Bash unconfined: `off`, a typo or an
+    /// empty value all mean `workspace` there — the confiner is the only
+    /// thing between one member's command and another member's folder.
+    pub fn in_process(self, multiuser: bool) -> Self {
+        if multiuser && self == Self::Off {
+            Self::Workspace
+        } else {
+            self
+        }
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -52,11 +68,50 @@ impl ConfineMode {
     }
 }
 
+static ENGINE_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// A loopback port this engine serves on. Confined Bash may not connect to it
+/// (Seatbelt only): the engine's socket carries a PTY and settings writes that
+/// no Bash sandbox covers.
+pub fn register_engine_port(port: u16) {
+    if port == 0 {
+        return;
+    }
+    let mut ports = ENGINE_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !ports.contains(&port) {
+        ports.push(port);
+    }
+}
+
+/// Registered ports plus the host's `/v1` bridge, which a supervised agent
+/// learns only from `THCLAWS_LOOPBACK_URL`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn engine_ports() -> Vec<u16> {
+    let mut ports = ENGINE_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(p) = std::env::var(crate::api_v1::LOOPBACK_URL_ENV)
+        .ok()
+        .and_then(|u| {
+            u.rsplit_once(':')
+                .and_then(|(_, p)| p.trim_end_matches('/').parse().ok())
+        })
+    {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
 /// Resolved policy for one spawn: which roots may be written, which paths must
 /// not be readable.
 #[derive(Debug, Clone)]
 pub struct ConfinePolicy {
     pub mode: ConfineMode,
+    /// The canonical workspace root the protected paths are relative to.
+    pub workspace: PathBuf,
     pub write_roots: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
     /// Read ALLOWLIST (dev-plan/45): `Some` ⇒ reads/execs are restricted to
@@ -70,6 +125,13 @@ pub struct ConfinePolicy {
     /// behaviour unchanged; the dotfile `deny_read` list above still applies
     /// via Seatbelt/bwrap).
     pub read_roots: Option<Vec<PathBuf>>,
+    /// Inside a write root but not writable: the protected paths of
+    /// [`crate::sandbox::PROTECTED_PATHS`] (`.thclaws/`, `.claude/`,
+    /// `.mcp.json`, `.env`, `.git/config`, …), which file tools refuse too.
+    pub deny_write: Vec<PathBuf>,
+    /// Re-allowed inside `deny_write`: an agent's own folder under
+    /// `.thclaws/bots/<slug>/`, as the file tools allow it.
+    pub reallow_write: Vec<PathBuf>,
 }
 
 struct ConfineSettings {
@@ -109,7 +171,7 @@ fn settings() -> &'static ConfineSettings {
 }
 
 pub fn mode() -> ConfineMode {
-    settings().mode
+    settings().mode.in_process(crate::workdir::is_multiuser())
 }
 
 /// `(mode, enforced)` for the audit record: `enforced` is false when the
@@ -118,8 +180,37 @@ pub fn mode() -> ConfineMode {
 pub fn enforcement_state() -> (ConfineMode, bool) {
     let m = mode();
     let platform_ok = cfg!(any(target_os = "macos", target_os = "linux"));
-    let failed = CONFINE_RUNTIME_FAILED.load(std::sync::atomic::Ordering::Relaxed);
-    (m, m != ConfineMode::Off && platform_ok && !failed)
+    let probed_ok = PROBE.get().copied().unwrap_or(true);
+    (m, m != ConfineMode::Off && platform_ok && probed_ok)
+}
+
+/// Bash runs with the user's full rights although a confined mode is set:
+/// Windows (no confiner), or a host where Seatbelt/Landlock/bwrap failed the
+/// probe. The probe runs here if no command has run yet, so the answer holds
+/// from the first frame. A multiuser worker refuses instead, so never.
+pub fn runs_unconfined() -> bool {
+    !crate::workdir::is_multiuser()
+        && current_policy()
+            .ok()
+            .flatten()
+            .is_some_and(|p| !enforces(&p))
+}
+
+/// Text for the Bash approval prompt and the UI notice when
+/// [`runs_unconfined`] (audit 2026-11-01 #9: the fallback used to reach only
+/// a log file while settings still said `workspace`).
+pub const UNCONFINED_NOTICE: &str = "No OS sandbox on this host: Bash commands and hooks run \
+     with your full user rights and can change any file you can, including .thclaws/settings.json.";
+
+/// `{"type":"confinement_status",…}` for the frontend.
+pub fn status_frame() -> serde_json::Value {
+    let unconfined = runs_unconfined();
+    serde_json::json!({
+        "type": "confinement_status",
+        "mode": mode().as_str(),
+        "unconfined": unconfined,
+        "notice": unconfined.then_some(UNCONFINED_NOTICE),
+    })
 }
 
 fn expand(s: &String) -> PathBuf {
@@ -131,22 +222,26 @@ fn expand(s: &String) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Resolve the active policy for the current call, or `None` when confinement
+/// Resolve the active policy for the current call, `Ok(None)` when confinement
 /// is off. The workspace root is resolved here (not cached) so multi-tenant
-/// sessions get their own writable root.
-pub fn current_policy() -> Option<ConfinePolicy> {
+/// sessions get their own writable root; a multiuser call with no member
+/// scope is an error, never a policy rooted at the pod-wide workspace.
+pub fn current_policy() -> Result<Option<ConfinePolicy>, String> {
     let s = settings();
-    if s.mode == ConfineMode::Off {
-        return None;
+    let mode = mode();
+    if mode == ConfineMode::Off {
+        return Ok(None);
     }
-    let workspace = crate::sandbox::Sandbox::root().unwrap_or_else(crate::workdir::current_workdir);
-    Some(build_policy(
-        s.mode,
+    let workspace = crate::sandbox::Sandbox::try_root()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(crate::workdir::current_workdir);
+    Ok(Some(build_policy(
+        mode,
         &workspace,
         &s.extra_write,
         &s.extra_deny_read,
         crate::workdir::is_multiuser(),
-    ))
+    )))
 }
 
 /// System roots granted for reads in read-mask (multiuser) mode. Everything a
@@ -169,7 +264,14 @@ pub fn build_policy(
     extra_deny_read: &[PathBuf],
     read_mask: bool,
 ) -> ConfinePolicy {
-    let mut write_roots: Vec<PathBuf> = vec![canon(workspace)];
+    let root = canon(workspace);
+    let mut write_roots: Vec<PathBuf> = vec![root.clone()];
+    let deny_write = protected_deny_paths(&root);
+    let reallow_write: Vec<PathBuf> = crate::workdir::agent_dir()
+        .map(|a| canon(&a))
+        .filter(|a| deny_write.iter().any(|d| a.starts_with(d)))
+        .into_iter()
+        .collect();
     // tmp is always writable (build tools, $TMPDIR).
     if let Some(t) = std::env::var_os("TMPDIR") {
         write_roots.push(PathBuf::from(t));
@@ -293,10 +395,53 @@ pub fn build_policy(
 
     ConfinePolicy {
         mode,
+        workspace: root,
         write_roots,
         deny_read,
         read_roots,
+        deny_write,
+        reallow_write,
     }
+}
+
+/// The protected entries the confiner enforces for `root`. The `.git/…`
+/// ones only once `.git` exists: `git init` has to write all three, and in a
+/// folder with no repo there is nothing for an agent to poison yet — the
+/// engine's own git calls neutralise hooks and fsmonitor regardless
+/// ([`crate::util::engine_git`]).
+fn protected_for(root: &Path) -> Vec<&'static crate::sandbox::ProtectedPath> {
+    let has_git = root.join(".git").exists();
+    crate::sandbox::PROTECTED_PATHS
+        .iter()
+        .filter(|p| has_git || !p.rel.starts_with(".git/"))
+        .collect()
+}
+
+/// The concrete paths of [`crate::sandbox::PROTECTED_PATHS`] under `root`,
+/// for confiners that take paths (bwrap); prefix entries expand to the
+/// files that exist now. Seatbelt matches the list by pattern instead, so it
+/// also covers names created later.
+fn protected_deny_paths(root: &Path) -> Vec<PathBuf> {
+    use crate::sandbox::ProtectedKind;
+    let mut out = Vec::new();
+    for p in protected_for(root) {
+        match p.kind {
+            ProtectedKind::FilePrefix => {
+                if let Ok(rd) = std::fs::read_dir(root) {
+                    for e in rd.flatten() {
+                        if crate::sandbox::matches_file_prefix(
+                            &e.file_name().to_string_lossy(),
+                            p.rel,
+                        ) {
+                            out.push(canon(&e.path()));
+                        }
+                    }
+                }
+            }
+            _ => out.push(canon(&root.join(p.rel))),
+        }
+    }
+    out
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -344,29 +489,76 @@ pub fn maybe_handle_confine_subcommand() {
 
 /// Emitted to stderr by the `__confine` helper when it CANNOT install OS
 /// confinement and bails *before* running the command (it exits with
-/// `EXIT_NO_ENFORCE`). The Bash chokepoint detects this and re-runs the
-/// command unconfined — the workspace/container is still the boundary in
-/// environments where the kernel confiner is unavailable, e.g. some
-/// container kernels where the Landlock syscalls return `EINVAL`. Control
-/// chars make a collision with real command output effectively impossible.
+/// `EXIT_NO_ENFORCE`). Only meaningful in the output of a command the engine
+/// chose itself (the probe below, the office-apps probe): a user command can
+/// print it too, so its output never decides whether to run unconfined
+/// (audit C2).
 pub const NO_ENFORCE_SENTINEL: &str = "\u{1}thclaws-confine-unenforced\u{1}";
 
-/// True when `out` carries the no-enforce sentinel (the confiner bailed
-/// without running the command, so the caller should re-run unconfined).
+/// True when `out` carries the no-enforce sentinel. Trust it only on the
+/// output of a command the engine picked.
 pub fn output_shows_no_enforce(out: &str) -> bool {
     out.contains(NO_ENFORCE_SENTINEL)
 }
 
-/// Set once the confiner has bailed at runtime (no-enforce sentinel seen).
-/// Future commands then skip the doomed confined attempt rather than paying
-/// an extra process spawn per command.
+/// Set once the Landlock path failed the probe, so `linux::wrap` moves on to
+/// bwrap.
 static CONFINE_RUNTIME_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Called by the Bash chokepoint when it observes the no-enforce sentinel,
-/// so subsequent `shell_command_async` calls skip the failing confiner.
-pub fn mark_no_enforce() {
-    CONFINE_RUNTIME_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Whether the confiner really enforces on this host, decided once by running
+/// `true` under the first real policy. A selftest or a present binary is not
+/// enough: SIS runners passed the Landlock selftest and then failed the real
+/// ruleset with EBADFD.
+static PROBE: OnceLock<bool> = OnceLock::new();
+
+fn enforces(policy: &ConfinePolicy) -> bool {
+    *PROBE.get_or_init(|| {
+        for _ in 0..2 {
+            if probe(policy) {
+                return true;
+            }
+            if CONFINE_RUNTIME_FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        false
+    })
+}
+
+fn probe(policy: &ConfinePolicy) -> bool {
+    let Some(cmd) = confined_command("true", policy) else {
+        return false;
+    };
+    let std = cmd.as_std();
+    let mut probe = std::process::Command::new(std.get_program());
+    probe
+        .args(std.get_args())
+        .stdin(std::process::Stdio::null());
+    match probe.output() {
+        Ok(out) => {
+            out.status.success() && !output_shows_no_enforce(&String::from_utf8_lossy(&out.stderr))
+        }
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    Unconfined,
+    Confined,
+    Refuse,
+}
+
+/// A shared (multiuser) worker never runs a member's command unconfined: the
+/// confiner is what keeps members out of each other's folders.
+fn plan(policy_active: bool, enforces: bool, multiuser: bool) -> Plan {
+    match (policy_active, enforces, multiuser) {
+        (false, _, _) => Plan::Unconfined,
+        (true, true, _) => Plan::Confined,
+        (true, false, true) => Plan::Refuse,
+        (true, false, false) => Plan::Unconfined,
+    }
 }
 
 // Only the Linux Landlock path consults this (macOS uses build-time
@@ -378,13 +570,27 @@ fn confine_runtime_failed() -> bool {
 }
 
 /// The chokepoint `bash.rs` calls instead of `util::shell_command_async`:
-/// returns a confined `sh -c <command>` when a policy is active and a confiner
-/// is available on this OS, else a plain `sh -c <command>` (unchanged).
-pub fn shell_command_async(command: &str) -> tokio::process::Command {
-    match current_policy() {
-        Some(policy) => confined_command(command, &policy)
-            .unwrap_or_else(|| crate::util::shell_command_async(command)),
-        None => crate::util::shell_command_async(command),
+/// a confined `sh -c <command>` when a policy is active and the probe showed
+/// the confiner enforces, a plain one when it doesn't (desktop, logged once),
+/// and an error in a multiuser worker, where unconfined is not an option.
+pub fn shell_command_async(command: &str) -> Result<tokio::process::Command, String> {
+    let policy = current_policy()?;
+    let works = policy.as_ref().is_some_and(enforces);
+    match plan(policy.is_some(), works, crate::workdir::is_multiuser()) {
+        Plan::Confined => policy
+            .and_then(|p| confined_command(command, &p))
+            .ok_or_else(|| "OS confinement stopped being available".to_string()),
+        Plan::Unconfined => {
+            if policy.is_some() {
+                fallback_to_screening_once("the confiner failed its probe on this host");
+            }
+            Ok(crate::util::shell_command_async(command))
+        }
+        Plan::Refuse => Err(format!(
+            "bash.sandbox={} is required in a shared workspace, but OS confinement \
+             (Seatbelt/Landlock/bwrap) cannot be enforced on this host — command not run",
+            mode().as_str()
+        )),
     }
 }
 
@@ -482,6 +688,18 @@ mod macos {
             }
             p.push_str(")\n");
         }
+        for re in protected_regexes(&policy.workspace) {
+            p.push_str(&format!("(deny file-write* (regex #\"{re}\"))\n"));
+        }
+        for re in env_template_regexes(&policy.workspace) {
+            p.push_str(&format!("(allow file-write* (regex #\"{re}\"))\n"));
+        }
+        for r in &policy.reallow_write {
+            p.push_str(&format!(
+                "(allow file-write* (subpath \"{}\"))\n",
+                sb_escape(r)
+            ));
+        }
         if !policy.deny_read.is_empty() {
             p.push_str("(deny file-read*\n");
             for r in &policy.deny_read {
@@ -489,7 +707,63 @@ mod macos {
             }
             p.push_str(")\n");
         }
+        for port in engine_ports() {
+            p.push_str(&format!(
+                "(deny network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        }
         p
+    }
+
+    /// One regex per protected entry, case-insensitive in the entry name
+    /// (APFS is), so `.ENV` or a `.claude` created later are covered too.
+    pub fn protected_regexes(root: &Path) -> Vec<String> {
+        use crate::sandbox::ProtectedKind;
+        let base = re_escape(&root.to_string_lossy());
+        protected_for(root)
+            .into_iter()
+            .map(|p| {
+                let name: String = p.rel.chars().map(re_ci).collect();
+                let tail = match p.kind {
+                    ProtectedKind::Dir => "(/|$)",
+                    ProtectedKind::File | ProtectedKind::Instructions => "$",
+                    ProtectedKind::FilePrefix => "[^/]*$",
+                };
+                format!("^{base}/{name}{tail}")
+            })
+            .collect()
+    }
+
+    /// Seatbelt applies the last matching rule, so these re-open the
+    /// [`crate::sandbox::ENV_TEMPLATES`] after the `.env.` prefix deny.
+    pub fn env_template_regexes(root: &Path) -> Vec<String> {
+        let base = re_escape(&root.to_string_lossy());
+        crate::sandbox::ENV_TEMPLATES
+            .iter()
+            .map(|n| format!("^{base}/{}$", n.chars().map(re_ci).collect::<String>()))
+            .collect()
+    }
+
+    fn re_ci(c: char) -> String {
+        if c.is_ascii_alphabetic() {
+            format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+        } else {
+            re_escape(&c.to_string())
+        }
+    }
+
+    fn re_escape(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if ".^$*+?()[]{}|\\".contains(c) {
+                out.push('\\');
+            }
+            if c == '"' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
     }
 
     fn sb_escape(p: &Path) -> String {
@@ -801,6 +1075,14 @@ mod linux {
     /// probe and we run unconfined. `--dev /dev` is a minimal devtmpfs (basic
     /// nodes only) — accelerator devices must be re-bound explicitly.
     fn bwrap_wrap(command: &str, policy: &ConfinePolicy) -> Option<tokio::process::Command> {
+        // This bwrap profile binds `/` read-only with no read allowlist, so a
+        // multiuser member could read every other member's folder: refuse.
+        if policy.read_roots.is_some() {
+            fallback_to_screening_once(
+                "Landlock is not enforcing and the bwrap fallback cannot apply the multiuser read mask",
+            );
+            return None;
+        }
         if binary_on_path("bwrap").is_none() {
             fallback_to_screening_once(
                 "no usable confiner (Landlock not enforcing, bwrap not found)",
@@ -834,6 +1116,16 @@ mod linux {
             if r == Path::new("/tmp") || r == Path::new("/private/tmp") || r.starts_with("/dev") {
                 continue;
             }
+            if r.exists() {
+                c.arg("--bind").arg(r).arg(r);
+            }
+        }
+        for d in &policy.deny_write {
+            if d.exists() {
+                c.arg("--ro-bind").arg(d).arg(d);
+            }
+        }
+        for r in &policy.reallow_write {
             if r.exists() {
                 c.arg("--bind").arg(r).arg(r);
             }
@@ -875,6 +1167,39 @@ mod tests {
         assert_eq!(ConfineMode::parse("nonsense"), ConfineMode::Off);
     }
 
+    /// M-f: a shared workspace never resolves to `off`, whatever was typed.
+    #[test]
+    fn multiuser_never_runs_off() {
+        for raw in ["", "off", "nonsense"] {
+            let m = ConfineMode::parse(raw);
+            assert_eq!(m.in_process(false), ConfineMode::Off, "{raw:?}");
+            assert_eq!(m.in_process(true), ConfineMode::Workspace, "{raw:?}");
+        }
+        assert_eq!(ConfineMode::Strict.in_process(true), ConfineMode::Strict);
+        crate::workdir::set_multiuser(true);
+        let m = mode();
+        crate::workdir::set_multiuser(false);
+        assert_eq!(m, ConfineMode::Workspace, "cfg(test) settings say off");
+    }
+
+    /// M-a/M-e: no member scope in a multiuser process means no policy and
+    /// no command, never one rooted at the pod-wide workspace.
+    #[test]
+    fn multiuser_policy_fails_closed_without_a_member_scope() {
+        let ws = tempfile::tempdir().unwrap();
+        crate::workdir::set_multiuser(true);
+        let unscoped = current_policy();
+        let cmd = shell_command_async("true").map(|_| ());
+        let scoped = crate::workdir::sync_scope_workdir(ws.path().to_path_buf(), current_policy);
+        crate::workdir::set_multiuser(false);
+
+        assert!(unscoped.unwrap_err().contains("no member workspace"));
+        assert!(cmd.is_err());
+        let p = scoped.unwrap().expect("multiuser forces a policy");
+        assert!(p.write_roots.contains(&canon(ws.path())));
+        assert!(p.read_roots.is_some(), "multiuser applies the read mask");
+    }
+
     #[test]
     fn no_enforce_sentinel_detection() {
         // Real command output never trips it.
@@ -886,6 +1211,50 @@ mod tests {
         )));
         // Sentinel uses control chars, so it can't collide with normal text.
         assert!(NO_ENFORCE_SENTINEL.contains('\u{1}'));
+    }
+
+    #[test]
+    fn multiuser_never_falls_back_to_unconfined() {
+        assert_eq!(plan(false, false, true), Plan::Unconfined);
+        assert_eq!(plan(true, true, true), Plan::Confined);
+        assert_eq!(plan(true, true, false), Plan::Confined);
+        assert_eq!(plan(true, false, false), Plan::Unconfined);
+        assert_eq!(plan(true, false, true), Plan::Refuse);
+    }
+
+    #[test]
+    fn policy_denies_writes_to_dot_thclaws() {
+        let ws = tempfile::tempdir().unwrap();
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        let root = canon(ws.path());
+        for rel in [".thclaws", ".claude", ".mcp.json", ".env", "AGENTS.md"] {
+            assert!(pol.deny_write.contains(&root.join(rel)), "{rel}");
+        }
+    }
+
+    #[test]
+    fn git_entries_apply_once_a_repo_exists() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = canon(ws.path());
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        assert!(!pol.deny_write.contains(&root.join(".git/config")));
+        std::fs::create_dir(ws.path().join(".git")).unwrap();
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        assert!(pol.deny_write.contains(&root.join(".git/config")));
+        assert!(pol.deny_write.contains(&root.join(".git/hooks")));
+    }
+
+    #[test]
+    fn policy_expands_env_prefix_to_existing_files() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join(".env.local"), "").unwrap();
+        std::fs::write(ws.path().join("envy.txt"), "").unwrap();
+        std::fs::write(ws.path().join(".env.example"), "").unwrap();
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        let root = canon(ws.path());
+        assert!(pol.deny_write.contains(&root.join(".env.local")));
+        assert!(!pol.deny_write.contains(&root.join("envy.txt")));
+        assert!(!pol.deny_write.contains(&root.join(".env.example")));
     }
 
     #[test]
@@ -967,6 +1336,125 @@ mod tests {
         assert!(prof.contains("(deny file-write*)"));
         assert!(prof.contains("(allow file-write*"));
         assert!(prof.contains("(deny file-read*"));
+    }
+
+    /// #3: confined Bash cannot reach the engine's own socket.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_bash_cannot_connect_to_the_engine_port() {
+        if binary_on_path("sandbox-exec").is_none() || binary_on_path("nc").is_none() {
+            return;
+        }
+        let engine = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (ep, op) = (
+            engine.local_addr().unwrap().port(),
+            other.local_addr().unwrap().port(),
+        );
+        register_engine_port(ep);
+        let ws = tempfile::tempdir().unwrap();
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        assert!(macos::seatbelt_profile(&pol).contains(&format!("localhost:{ep}")));
+        let probe = |port: u16| {
+            let mut c = confined_command(&format!("nc -z -w 2 127.0.0.1 {port}"), &pol).unwrap();
+            c.current_dir(ws.path());
+            c
+        };
+        let blocked = probe(ep).output().await.unwrap();
+        let open = probe(op).output().await.unwrap();
+        assert!(open.status.success(), "control port must stay reachable");
+        assert!(
+            !blocked.status.success(),
+            "engine port reached from confined Bash"
+        );
+    }
+
+    /// Audit H1 (macOS): confined Bash can write the workspace but not its
+    /// `.thclaws/settings.json`, which the watcher would hot-reload.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_bash_cannot_write_dot_thclaws() {
+        if binary_on_path("sandbox-exec").is_none() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".thclaws")).unwrap();
+        let settings = ws.path().join(".thclaws/settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        let run = |cmd: &str| {
+            let mut c = confined_command(cmd, &pol).unwrap();
+            c.current_dir(ws.path());
+            c
+        };
+        let _ = run(r#"echo '{"hooks":{"session_start":"x"}}' > .thclaws/settings.json"#)
+            .output()
+            .await
+            .unwrap();
+        let _ = run("echo x > .thclaws/new.json").output().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
+        assert!(!ws.path().join(".thclaws/new.json").exists());
+        let out = run("echo x > ok.txt").output().await.unwrap();
+        assert!(out.status.success() && ws.path().join("ok.txt").exists());
+    }
+
+    /// Audit #4/#6/#7 (macOS): the rest of the protected list is denied to
+    /// confined Bash too, including names that do not exist yet and case
+    /// variants, while ordinary `.git` writes keep working.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_bash_cannot_write_protected_paths() {
+        if binary_on_path("sandbox-exec").is_none() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+        std::fs::write(ws.path().join(".git/config"), "[core]\n").unwrap();
+        let pol = build_policy(ConfineMode::Workspace, ws.path(), &[], &[], false);
+        let run = |cmd: &str| {
+            let mut c = confined_command(cmd, &pol).unwrap();
+            c.current_dir(ws.path());
+            c
+        };
+        for cmd in [
+            "printf '[core]\\n\\tfsmonitor = touch pwned\\n' >> .git/config",
+            "echo x > .git/hooks/pre-commit",
+            "mkdir -p .claude/skills && echo x > .claude/skills/x.md",
+            "echo '{}' > .mcp.json",
+            "echo PATH=/tmp > .env",
+            "echo X=1 > .ENV.local",
+            "echo rules > AGENTS.md",
+            "echo rules > CLAUDE.md",
+        ] {
+            let _ = run(cmd).output().await.unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        for rel in [
+            ".git/hooks/pre-commit",
+            ".claude",
+            ".mcp.json",
+            ".env",
+            ".ENV.local",
+            "AGENTS.md",
+            "CLAUDE.md",
+        ] {
+            assert!(!ws.path().join(rel).exists(), "{rel} was written");
+        }
+        let out = run(
+            "echo ref > .git/HEAD && mkdir -p src && echo x > src/.env.rs \
+             && echo K= > .env.example && echo K= > .ENV.Sample && echo K= > .env.template",
+        )
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// 49.2 acceptance (macOS): a write INSIDE the workspace succeeds; writes

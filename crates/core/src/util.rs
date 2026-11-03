@@ -504,6 +504,39 @@ pub fn direct_command(program: &str) -> std::process::Command {
     c
 }
 
+/// `git` for the engine's own calls (prompt context, team worktrees and
+/// merges). Those run unconfined, in a repo whose `.git/config` an agent or
+/// a cloned project controls, so the settings that make git execute
+/// repo-chosen programs are overridden: an fsmonitor hook runs on every
+/// `git status`, and hooks run on commit/merge/checkout (audit 2026-11-01
+/// #4). System config stays on — Git for Windows keeps `core.autocrlf`
+/// there, and worktree checkouts must match the user's.
+pub fn engine_git() -> std::process::Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut c = std::process::Command::new("git");
+    c.args(ENGINE_GIT_SAFETY_ARGS);
+    #[cfg(target_os = "windows")]
+    c.creation_flags(0x08000000);
+    c
+}
+
+pub const ENGINE_GIT_SAFETY_ARGS: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
+];
+
+/// cmd.exe looks for a bare program name (`git`, `npm`) in the current
+/// directory before PATH, so a `git.bat` planted in the workspace ran in
+/// place of git. With this set cmd.exe searches PATH only.
+#[cfg(target_os = "windows")]
+const NO_CWD_IN_EXE_PATH: &str = "NoDefaultCurrentDirectoryInExePath";
+
 /// Build a sync `std::process::Command` that runs a shell-string in
 /// the platform's default shell. On Windows this is `cmd.exe /C
 /// <cmd>`; on Unix it's `/bin/sh -c <cmd>`. Centralized here so the
@@ -518,7 +551,15 @@ pub fn direct_command(program: &str) -> std::process::Command {
 /// for the override path.
 pub fn shell_command_sync(command: &str) -> std::process::Command {
     let (shell, flag) = shell_invocation();
-    let mut c = std::process::Command::new(shell);
+    let mut c = std::process::Command::new(&shell);
+    #[cfg(target_os = "windows")]
+    if is_default_cmd(&shell, &flag) {
+        use std::os::windows::process::CommandExt as _;
+        c.args(["/S", "/C"]).raw_arg(cmd_s_c_arg(command));
+    } else {
+        c.arg(flag).arg(command);
+    }
+    #[cfg(not(target_os = "windows"))]
     c.arg(flag).arg(command);
 
     #[cfg(target_os = "windows")]
@@ -529,6 +570,7 @@ pub fn shell_command_sync(command: &str) -> std::process::Command {
         }
         // hide the console window
         c.creation_flags(0x08000000);
+        c.env(NO_CWD_IN_EXE_PATH, "1");
     }
 
     c
@@ -595,6 +637,40 @@ fn windows_python_shim_dir() -> Option<&'static std::path::Path> {
 /// Mostly equivalent to a `/v1/restart` on the pod side, but
 /// without involving Kubernetes — useful on a laptop where there's
 /// no supervisor to bring the process back.
+const REEXEC_PARENT: &str = "THCLAWS_REEXEC_PARENT";
+
+/// #226: on Windows a restart is a spawn, so the process that asked for it is
+/// still exiting — and still holding handles under `.thclaws/` — while the
+/// new one starts. Anything that moves the workspace waits for it first.
+/// Elsewhere `exec` keeps one process and this returns at once.
+pub fn wait_for_reexec_parent(timeout: std::time::Duration) {
+    let Some(pid) = std::env::var(REEXEC_PARENT)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    else {
+        return;
+    };
+    std::env::remove_var(REEXEC_PARENT);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        // SAFETY: plain Win32 calls on a handle we own and close; a pid that
+        // is already gone yields a null handle and nothing to wait for.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                WaitForSingleObject(h, timeout.as_millis().min(u32::MAX as u128) as u32);
+                CloseHandle(h);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (pid, timeout);
+}
+
 pub fn reexec_self() -> std::io::Error {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -626,6 +702,7 @@ pub fn reexec_self() -> std::io::Error {
         if let Some(dir) = &cwd {
             c.current_dir(dir);
         }
+        c.env(REEXEC_PARENT, std::process::id().to_string());
         let res = c.spawn();
         match res {
             Ok(_) => {
@@ -640,7 +717,14 @@ pub fn reexec_self() -> std::io::Error {
 /// tool). Same shell-resolution logic as [`shell_command_sync`].
 pub fn shell_command_async(command: &str) -> tokio::process::Command {
     let (shell, flag) = shell_invocation();
-    let mut c = tokio::process::Command::new(shell);
+    let mut c = tokio::process::Command::new(&shell);
+    #[cfg(target_os = "windows")]
+    if is_default_cmd(&shell, &flag) {
+        c.args(["/S", "/C"]).raw_arg(cmd_s_c_arg(command));
+    } else {
+        c.arg(flag).arg(command);
+    }
+    #[cfg(not(target_os = "windows"))]
     c.arg(flag).arg(command);
 
     #[cfg(target_os = "windows")]
@@ -653,9 +737,24 @@ pub fn shell_command_async(command: &str) -> tokio::process::Command {
         }
         // hide the console window
         c.creation_flags(0x08000000);
+        c.env(NO_CWD_IN_EXE_PATH, "1");
     }
 
     c
+}
+
+/// `cmd /C` with a normally escaped argument turns every `"` into `\"`,
+/// which cmd does not understand, so `git commit -m "a b"` arrived as
+/// `\"a` and `b\"`. `/S /C "<command>"` makes cmd strip exactly the outer
+/// pair and run the rest verbatim.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_default_cmd(shell: &str, flag: &str) -> bool {
+    shell.eq_ignore_ascii_case("cmd") && flag.eq_ignore_ascii_case("/C")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn cmd_s_c_arg(command: &str) -> String {
+    format!("\"{command}\"")
 }
 
 /// Resolve `(shell, flag)` for the current host. Honors
@@ -674,6 +773,137 @@ pub(crate) fn shell_invocation() -> (String, String) {
         ("cmd".to_string(), "/C".to_string())
     } else {
         ("/bin/sh".to_string(), "-c".to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+thread_local! {
+    pub static TEST_UI_MASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// A Job Object holding one shell child and everything it starts.
+///
+/// Windows has no process groups to signal, so killing `cmd.exe` left its
+/// children running after Stop or a timeout (audit 2026-11-01, Windows).
+/// The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: dropping
+/// it kills the whole tree, [`KillOnCloseJob::release`] lets the tree outlive
+/// it (a background server). Processes the child starts before it is
+/// assigned escape the job; for `cmd /C` that window is its own startup.
+#[cfg(target_os = "windows")]
+pub struct KillOnCloseJob(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle is a kernel object reference, usable from any thread.
+#[cfg(target_os = "windows")]
+unsafe impl Send for KillOnCloseJob {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for KillOnCloseJob {}
+
+#[cfg(target_os = "windows")]
+impl KillOnCloseJob {
+    pub fn for_child(child: &tokio::process::Child) -> Option<Self> {
+        Self::for_process(child.raw_handle()? as windows_sys::Win32::Foundation::HANDLE)
+    }
+
+    fn for_process(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: plain Win32 calls; the handle is owned by `Self` from here
+        // and closed exactly once in `Drop`.
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let job = Self(h);
+            if !job.set_kill_on_close(true) || AssignProcessToJobObject(job.0, process) == 0 {
+                return None;
+            }
+            // UI limits are extra; failing them (e.g. inside a host's own job)
+            // must not cost the tree kill.
+            if !job.restrict_ui() {
+                eprintln!("[bash] could not apply Job UI limits; continuing without them");
+            }
+            Some(job)
+        }
+    }
+
+    /// Keep the tree off the clipboard's contents, desktops, global atoms,
+    /// system parameters, display settings and logoff/shutdown. Writing the
+    /// clipboard stays allowed (`clip`). Other windows are NOT fenced off
+    /// (UILIMIT_HANDLES broke `start <url>`); SendInput is never limited by a job.
+    fn restrict_ui(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicUIRestrictions, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+            JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+            JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+            JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+        };
+        #[allow(unused_mut)]
+        let mut mask = JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS;
+        #[cfg(test)]
+        if let Some(m) = TEST_UI_MASK.with(|m| m.get()) {
+            mask = m;
+        }
+        let info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: mask,
+        };
+        // SAFETY: valid job handle; the pointer/length pair describes `info`.
+        unsafe {
+            SetInformationJobObject(
+                self.0,
+                JobObjectBasicUIRestrictions,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            ) != 0
+        }
+    }
+
+    fn set_kill_on_close(&self, on: bool) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // SAFETY: a zeroed JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a valid
+        // "no limits" value, and the pointer/length pair describes it.
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            if on {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            SetInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        }
+    }
+
+    /// Kill every process in the job now.
+    pub fn kill(self) {
+        // SAFETY: valid job handle; closing follows in Drop.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+
+    /// Close the job without killing what is in it.
+    pub fn release(self) {
+        self.set_kill_on_close(false);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateJobObjectW and is closed once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 

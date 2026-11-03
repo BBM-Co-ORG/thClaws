@@ -30,7 +30,7 @@ use crate::providers::provider_has_credentials;
 use crate::session::SessionStore;
 use crate::shared_session::{SharedSessionHandle, ShellInput, ViewEvent};
 use crate::uploads::{
-    ensure_target_dir, ensure_uploads_dir, render_upload_message, unique_path, UploadedFile,
+    ensure_target_dir, ensure_uploads_dir, render_upload_message, write_unique, UploadedFile,
     UPLOADS_DIRNAME, UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES,
 };
 use axum::body::{Body, Bytes};
@@ -214,7 +214,7 @@ fn desktop_internal_serve(bind: &SocketAddr) -> bool {
     desktop_internal_serve_with(
         bind,
         std::env::var("THCLAWS_SUPERVISED").ok().as_deref(),
-        std::env::var("THCLAWS_SERVE_TOKEN").ok().as_deref(),
+        serve_token().as_deref(),
     ) && parent_is_this_binary()
 }
 
@@ -613,6 +613,17 @@ pub async fn run_with_engine(
             config.bind
         )));
     }
+    // H5: off loopback, a single-user serve with no bearer is the whole
+    // engine for anyone on the network. Multiuser (HMAC) and a gui-shell's
+    // own token authenticate every request themselves.
+    let own_auth = config.multi_tenant.is_some()
+        || config
+            .gui_shell
+            .as_ref()
+            .is_some_and(|m| !m.no_auth || m.no_auth_allow_public);
+    if let Some(msg) = crate::api_v1::guard::public_bind_refusal(&config.bind, own_auth) {
+        return Err(crate::error::Error::Tool(msg));
+    }
 
     // dev-plan/33 Tier 2 Mode B: when a shell is bound, swap the
     // React-frontend routes for the gui_shell::serve mount. The
@@ -645,8 +656,27 @@ pub async fn run_with_engine(
     // The address actually bound, not the one asked for: with `--port 0` the
     // two differ, and the banner used to print `:0`.
     let bound = listener.local_addr().unwrap_or(config.bind);
+    let app = loopback_guarded(app, &bound);
+    if is_loopback(&bound) {
+        crate::confine::register_engine_port(bound.port());
+    }
+    // The minted token is process-global; under the test harness every
+    // `run_on` shares one process, and one test's token would gate the rest.
+    let minted = if cfg!(test) {
+        None
+    } else {
+        ensure_loopback_token(
+            &bound,
+            config.multi_tenant.is_some() || config.gui_shell.is_some(),
+        )
+    };
     if config.gui_shell.is_none() {
         eprintln!("\x1b[36m[serve] thClaws listening on http://{bound}\x1b[0m");
+        if let Some(t) = &minted {
+            eprintln!(
+                "\x1b[36m[serve] open http://{bound}/?token={t} (no THCLAWS_SERVE_TOKEN was set, so this one is per launch)\x1b[0m"
+            );
+        }
         eprintln!("\x1b[36m[serve] open the URL above in your browser (over an SSH tunnel for remote access)\x1b[0m");
     }
     publish_bound_addr(bound);
@@ -1095,6 +1125,7 @@ fn classic_router(state: ServeState) -> Router {
         .route("/ws", get(ws_handler))
         .route("/upload", post(serve_upload).layer(upload_body_limit()))
         .route("/api/branding", get(serve_branding))
+        .route("/api/egress", get(serve_egress))
         .route("/gui-shell/{shell_id}", get(serve_gui_shell_index))
         .route("/gui-shell/{shell_id}/", get(serve_gui_shell_index))
         .route(
@@ -1174,6 +1205,11 @@ pub async fn run_supervisor_on(listener: tokio::net::TcpListener) -> crate::erro
         return Err(crate::error::Error::Tool(
             "--serve is disabled by org policy (policies.runtime.allow_serve = false)".into(),
         ));
+    }
+    if let Ok(addr) = listener.local_addr() {
+        if let Some(msg) = crate::api_v1::guard::public_bind_refusal(&addr, false) {
+            return Err(crate::error::Error::Tool(msg));
+        }
     }
     let workspace = std::env::current_dir()
         .map_err(|e| crate::error::Error::Tool(format!("workspace cwd unavailable: {e}")))?;
@@ -1290,8 +1326,16 @@ pub async fn run_supervisor_on(listener: tokio::net::TcpListener) -> crate::erro
         .local_addr()
         .map_err(|e| crate::error::Error::Tool(format!("listener address: {e}")))?;
     eprintln!("\x1b[36m[serve] thClaws host listening on http://{bound}\x1b[0m");
+    if is_loopback(&bound) {
+        crate::confine::register_engine_port(bound.port());
+    }
+    if let Some(t) = ensure_loopback_token(&bound, false) {
+        eprintln!(
+            "\x1b[36m[serve] open http://{bound}/?token={t} (no THCLAWS_SERVE_TOKEN was set, so this one is per launch)\x1b[0m"
+        );
+    }
     publish_bound_addr(bound);
-    axum::serve(listener, supervisor_router(sup))
+    axum::serve(listener, loopback_guarded(supervisor_router(sup), &bound))
         .await
         .map_err(|e| crate::error::Error::Tool(format!("serve: {e}")))?;
     Ok(())
@@ -1319,6 +1363,9 @@ fn supervisor_router(sup: Arc<crate::bots::supervisor::BotSupervisor>) -> Router
         .route("/gui-shell/{shell_id}/{*rel}", get(supervisor_forward))
         // The host forwards the raw body; the agent's `/upload` enforces the cap.
         .route("/upload", post(supervisor_forward))
+        // The cloud switch is box-wide (hub file + env), so the host answers
+        // it directly — every agent it supervises reads the same file.
+        .route("/api/egress", get(serve_egress))
         // dev-plan/60 G5: /cloud push|pull teleports the whole workspace, so
         // under a host it is the host's to serve — no single agent's tree is
         // the workspace.
@@ -1371,7 +1418,9 @@ async fn supervisor_ws(
     ws: WebSocketUpgrade,
     State(sup): State<Arc<crate::bots::supervisor::BotSupervisor>>,
     Query(q): Query<BotQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let origin = headers.get(axum::http::header::ORIGIN).cloned();
     // dev-plan/59 §6.3: the UI holds one socket per bot, so the slug travels
     // in the URL rather than in every frame. No `?bot=` is the plain
     // single-bot case and the pre-UI default.
@@ -1384,7 +1433,7 @@ async fn supervisor_ws(
     let counter = host_ws_connections();
     ws.on_upgrade(move |socket| async move {
         let _guard = WsGuard::new(counter);
-        crate::bots::proxy::relay(socket, bot).await
+        crate::bots::proxy::relay(socket, bot, origin).await
     })
 }
 
@@ -1830,14 +1879,140 @@ fn publish_bound_addr(bound: SocketAddr) {
 /// multiuser pod is skipped: `multiuser_auth` already proves identity
 /// there and the supervisor never runs one as a child.
 async fn serve_token_gate(State(single_user): State<bool>, req: Request, next: Next) -> Response {
-    if single_user && !serve_token_ok(req.headers(), req.uri().query()) {
+    // v0.151.0 stored the raw token in this cookie; expire it wherever it
+    // shows up so it stops being sent to every other port on this host.
+    let expire_raw = match (single_user, serve_token()) {
+        (true, Some(t)) => {
+            let name = serve_cookie_name(req.headers());
+            raw_cookie_present(req.headers(), &name, &t)
+                .then(|| format!("{name}=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"))
+        }
+        _ => None,
+    };
+    if single_user
+        && !public_index(&req)
+        && !serve_token_ok(req.headers(), req.uri().query())
+        && !cookie_asset_ok(&req)
+    {
         eprintln!(
             "\x1b[33m[serve] {} rejected: bad or missing bearer\x1b[0m",
             req.uri().path()
         );
-        return StatusCode::UNAUTHORIZED.into_response();
+        let mut r = StatusCode::UNAUTHORIZED.into_response();
+        if let Some(c) = expire_raw.and_then(|c| axum::http::HeaderValue::from_str(&c).ok()) {
+            r.headers_mut().append(axum::http::header::SET_COOKIE, c);
+        }
+        return r;
     }
-    next.run(req).await
+    // A gui-shell page opened with `?token=` loads its relative assets
+    // (style.css, main.js) without the query. A cookie covers those GETs
+    // only. Cookies are not scoped by port, so any other server on this host
+    // the browser visits receives it: it carries a digest, never the token,
+    // and authorises nothing but gui-shell asset reads.
+    let token_in_query = query_token(req.uri().query()).is_some();
+    let set_cookie = match (single_user, serve_token()) {
+        (true, Some(t))
+            if req.uri().path().starts_with("/gui-shell/")
+                && query_token(req.uri().query()).is_some_and(|q| token_matches(&t, &q)) =>
+        {
+            Some(format!(
+                "{}={}; HttpOnly; SameSite=Strict; Path=/",
+                serve_cookie_name(req.headers()),
+                asset_cookie_value(&t)
+            ))
+        }
+        _ => None,
+    };
+    let mut resp = next.run(req).await;
+    let set_cookie = set_cookie.or(expire_raw);
+    if let Some(c) = set_cookie.and_then(|c| axum::http::HeaderValue::from_str(&c).ok()) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, c);
+    }
+    if token_in_query {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
+}
+
+fn raw_cookie_present(headers: &axum::http::HeaderMap, name: &str, token: &str) -> bool {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .any(|(k, v)| k == name && token_matches(token, v))
+}
+
+fn asset_cookie_value(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(format!("thclaws-serve-asset-cookie\0{token}").as_bytes());
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The asset cookie: a plain GET/HEAD for a gui-shell file, nothing else.
+/// The webapp strips `?token=` from the address bar and keeps it in
+/// sessionStorage, so a reload asks for `/` bare. That page is the bundle
+/// compiled into the binary, the same for every caller, so it stays open;
+/// everything it then reaches (`/ws`, uploads, files, sync) is still gated.
+fn public_index(req: &Request) -> bool {
+    matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && req.uri().path() == "/"
+        && !req.headers().contains_key(axum::http::header::UPGRADE)
+}
+
+fn cookie_asset_ok(req: &Request) -> bool {
+    let Some(t) = serve_token() else {
+        return false;
+    };
+    let get = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    if !get
+        || req.headers().contains_key(axum::http::header::UPGRADE)
+        || !req.uri().path().starts_with("/gui-shell/")
+    {
+        return false;
+    }
+    let want = asset_cookie_value(&t);
+    let name = serve_cookie_name(req.headers());
+    req.headers()
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .any(|(k, v)| k == name && token_matches(&want, v))
+}
+
+/// Cookies are scoped by host, not port, so two `--serve` on one machine
+/// (e.g. :8460 and :8470) each need their own name.
+fn serve_cookie_name(headers: &axum::http::HeaderMap) -> String {
+    let port = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.rsplit_once(':').map(|(_, p)| p.to_string()))
+        .filter(|p| p.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| "0".into());
+    format!("thclaws_serve_{port}")
+}
+
+fn query_token(query: Option<&str>) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        pair.strip_prefix("token=").map(|t| {
+            urlencoding::decode(t)
+                .map(|d| d.into_owned())
+                .unwrap_or_else(|_| t.to_string())
+                .trim()
+                .to_string()
+        })
+    })
 }
 
 /// Build the Mode B Axum router. Mounts the bound shell at
@@ -2060,6 +2235,18 @@ fn multiuser_request_authed(
 
 fn is_loopback(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
+}
+
+/// A loopback listener still answers web pages: DNS rebinding and
+/// cross-site requests reach it with a foreign Host or Origin.
+fn loopback_guarded(app: Router, bound: &SocketAddr) -> Router {
+    if is_loopback(bound) {
+        app.layer(axum::middleware::from_fn(
+            crate::api_v1::guard::serve_loopback_guard,
+        ))
+    } else {
+        app
+    }
 }
 
 /// RAII guard that increments the WS-connection counter on
@@ -2444,6 +2631,21 @@ async fn serve_branding() -> impl IntoResponse {
     axum::Json(crate::branding::payload())
 }
 
+/// Whether this thClaws may reach the thClaws cloud — for the AI Server
+/// hub's 🔒/☁️ badge (dev-plan/71). Reports state, never a credential.
+async fn serve_egress() -> impl IntoResponse {
+    let aiserver = crate::aiserver::cached().is_some();
+    let (allowed, source) = crate::providers::thclaws_gateway::cloud_mode();
+    axum::Json(serde_json::json!({
+        "aiserver": aiserver,
+        // Off an AI Server box the gate does not exist: cloud use is allowed.
+        "allow_cloud": !aiserver || allowed,
+        "source": if aiserver { source } else { "not-aiserver" },
+        "cloud_credential": crate::providers::thclaws_gateway::has_cloud_credential(),
+        "switch_file": crate::profile::config_dir().map(|d| d.join("aiserver.json")),
+    }))
+}
+
 async fn serve_health() -> impl IntoResponse {
     let busy = crate::agent_activity::is_agent_busy()
         || background_jobs_alive()
@@ -2498,10 +2700,15 @@ async fn serve_gui_shell_asset(
 /// crafted `../etc/passwd` can't escape. Single-tenant per --serve
 /// process; multi-tenant adds HMAC in `build_shell_router`.
 async fn serve_file_asset(
+    State(state): State<ServeState>,
     axum::extract::Path(rel): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let cwd = crate::workdir::workspace_root();
+    let cwd = match caller_member_root(&state, &headers) {
+        Ok(Some((_, root))) => root,
+        Ok(None) => crate::workdir::workspace_root(),
+        Err(status) => return status.into_response(),
+    };
     let range = headers
         .get(axum::http::header::RANGE)
         .and_then(|v| v.to_str().ok());
@@ -2532,14 +2739,35 @@ struct UploadQuery {
 async fn serve_upload(
     State(state): State<ServeState>,
     Query(q): Query<UploadQuery>,
+    headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    let workspace = state.workspace.as_ref();
+    // Multiuser: the upload lands in, and is announced to, the calling
+    // member's own workspace and session — never the shared pod root.
+    let member = match caller_member_root(&state, &headers) {
+        Ok(m) => m,
+        Err(status) => return status.into_response(),
+    };
+    let (session_input, workspace_buf) = match &member {
+        Some((handle, root)) => (handle.input_tx.clone(), root.clone()),
+        None => (
+            state.shared.input_tx.clone(),
+            state.workspace.as_ref().to_path_buf(),
+        ),
+    };
+    let workspace = workspace_buf.as_path();
     let target_dir = q.dir.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let uploads_dir = match target_dir {
         Some(rel) => ensure_target_dir(workspace, rel),
         None => ensure_uploads_dir(workspace),
-    };
+    }
+    .and_then(|dir| {
+        if member.is_none() {
+            return Ok(dir);
+        }
+        crate::multi_tenant::resolve_member_path(workspace, &dir.to_string_lossy())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+    });
     let uploads_dir = match uploads_dir {
         Ok(p) => p,
         Err(e) => {
@@ -2583,7 +2811,6 @@ async fn serve_upload(
             .map(|s| s.to_string())
             .unwrap_or_else(|| "upload".to_string());
         let media_type = field.content_type().map(|s| s.to_string());
-        let dest = unique_path(&uploads_dir, &filename);
         let bytes = match field.bytes().await {
             Ok(b) => b,
             Err(e) => {
@@ -2610,16 +2837,19 @@ async fn serve_upload(
             )
                 .into_response();
         }
-        if let Err(e) = std::fs::write(&dest, &bytes) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("write {}: {e}", dest.display()),
-                })),
-            )
-                .into_response();
-        }
+        let dest = match write_unique(&uploads_dir, &filename, &bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("write {filename}: {e}"),
+                    })),
+                )
+                    .into_response();
+            }
+        };
         let relative_path = dest
             .strip_prefix(workspace)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -2648,7 +2878,7 @@ async fn serve_upload(
     // would make the agent react to files it isn't meant to see yet.
     if target_dir.is_none() {
         let synth = render_upload_message("serve", &saved);
-        let _ = state.shared.input_tx.send(ShellInput::Line(synth));
+        let _ = session_input.send(ShellInput::Line(synth));
     }
 
     let files: Vec<serde_json::Value> = saved
@@ -2668,6 +2898,32 @@ async fn serve_upload(
         .into_response()
 }
 
+/// Multiuser: the authenticated member's own `workspace-<id>/`. `None` off
+/// multiuser, or in the dev-plan/35 shared-cwd layout that has no per-member
+/// folder.
+fn member_workspace_root(shared: &SharedSessionHandle) -> Option<std::path::PathBuf> {
+    if !crate::workdir::is_multiuser() {
+        return None;
+    }
+    shared
+        .session_roots
+        .as_ref()
+        .and_then(|r| r.workspace_root.clone())
+}
+
+/// The calling member's session + root from the signed identity headers
+/// (never from a client-supplied path). `Ok(None)` = not multiuser.
+fn caller_member_root(
+    state: &ServeState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<(Arc<SharedSessionHandle>, std::path::PathBuf)>, StatusCode> {
+    if state.multi_tenant.is_none() || !crate::workdir::is_multiuser() {
+        return Ok(None);
+    }
+    let handle = resolve_session_handle(state, headers)?;
+    Ok(member_workspace_root(&handle).map(|root| (handle, root)))
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: axum::http::HeaderMap,
@@ -2681,7 +2937,25 @@ async fn ws_handler(
         Ok(handle) => handle,
         Err(status) => return status.into_response(),
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, resolved_shared))
+    let browser = browser_client(&headers);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, resolved_shared, browser))
+}
+
+/// #3 defense in depth: a browser always sends `Origin` on a WebSocket
+/// handshake; a bare client (curl, a script an agent wrote) need not. The PTY
+/// and the shell-tab switch open a shell outside the Bash sandbox, so they
+/// want a browser tab or the desktop window. This is not authentication — a
+/// local process holding the token can forge the header, and nothing on a
+/// loopback socket proves which process is on the other end. It turns a
+/// stolen token into a socket that can drive the agent (which still asks for
+/// approval) rather than one that gets a shell outright. On a loopback bind
+/// `serve_loopback_guard` has already refused any non-loopback Origin.
+fn browser_client(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|o| !o.is_empty() && o != "null")
 }
 
 /// dev-plan/35 Tier 1: verify HMAC headers + confirm the requested
@@ -2748,17 +3022,30 @@ fn verify_file_asset_for_user(
 /// supervisor runs several engines on loopback for different bots, because
 /// then any one of them is reachable by anything else on the machine.
 ///
-/// Configured by `THCLAWS_SERVE_TOKEN`, deliberately an env var and NOT a
-/// flag: argv is world-readable through `ps`, while the environment of a
-/// process is not readable by other users on either macOS or Linux.
-///
-/// **Unset or empty = no auth = exactly today's behaviour.** This is
-/// additive; an existing `--serve` user sees no change unless they opt in.
+/// A user may set `THCLAWS_SERVE_TOKEN` (an env var, not a flag: argv is
+/// world-readable through `ps`). A supervisor hands its child the token over
+/// stdin instead, and a loopback serve with none mints one at startup
+/// ([`ensure_loopback_token`]) — both held in-process, never in the env.
 fn serve_token() -> Option<String> {
-    std::env::var("THCLAWS_SERVE_TOKEN")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    crate::api_v1::guard::serve_token()
+}
+
+/// Loopback single-user `--serve` with no bearer accepted every local process,
+/// including an agent's own confined Bash. Mint one and print the URL that
+/// carries it, which is how the web UI picks it up (`?token=`). Skipped when
+/// something else authenticates: a proxy in front, multiuser HMAC, or a bound
+/// gui-shell's own token. Returns the minted token.
+fn ensure_loopback_token(bind: &SocketAddr, own_auth: bool) -> Option<String> {
+    if serve_token().is_some()
+        || own_auth
+        || !bind.ip().is_loopback()
+        || crate::api_v1::guard::serve_behind_proxy()
+    {
+        return None;
+    }
+    let token = crate::bots::supervisor::mint_token();
+    crate::api_v1::guard::set_serve_token(Some(token.clone()));
+    Some(token)
 }
 
 /// Constant-time compare so a wrong token cannot be recovered byte by byte
@@ -2789,18 +3076,7 @@ fn serve_token_ok(headers: &axum::http::HeaderMap, query: Option<&str>) -> bool 
             }
         }
     }
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some(t) = pair.strip_prefix("token=") {
-                // The value arrives percent-encoded from a browser.
-                let decoded = urlencoding::decode(t).unwrap_or(std::borrow::Cow::Borrowed(t));
-                if token_matches(&expected, decoded.trim()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    query_token(query).is_some_and(|t| token_matches(&expected, &t))
 }
 
 fn resolve_session_handle(
@@ -2863,7 +3139,12 @@ fn resolve_session_handle(
 /// alongside the snapshot frame. SERVE2's WS is half-duplex (inbound
 /// only) so the IpcContext + handle_ipc plumbing can be smoke-tested
 /// before the rendering layer is wired.
-async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedSessionHandle>) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: ServeState,
+    shared: Arc<SharedSessionHandle>,
+    browser: bool,
+) {
     // Tick the cloud-heartbeat counter for the lifetime of this socket.
     // `_ws_guard` decrements on drop so panics / early returns can't
     // leak a stale count. The cloud heartbeat task reads this to
@@ -3079,6 +3360,10 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
         }
     });
 
+    // The dev-plan/35 layout has no per-member folder; its members share the
+    // pod root by design, so frames scope to that instead of failing closed.
+    let ipc_root = member_workspace_root(&shared)
+        .or_else(|| crate::workdir::is_multiuser().then(crate::workdir::workspace_root));
     // Inbound reader loop.
     while let Some(frame) = stream.next().await {
         match frame {
@@ -3086,9 +3371,23 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
                 let Ok(msg) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
                     continue;
                 };
+                if !browser {
+                    let ty = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if let Some(reason) = crate::ipc::browser_only_refusal(ty) {
+                        (ctx.dispatch)(crate::ipc::refusal_frame(ty, &msg, reason));
+                        continue;
+                    }
+                }
                 // Web has no fall-through transport — anything
                 // handle_ipc doesn't recognize is silently dropped.
-                let _handled = handle_ipc(msg, &ctx);
+                // Multiuser: every file op in the frame resolves inside the
+                // calling member's own `workspace-<id>/` (C2).
+                let _handled = match ipc_root.clone() {
+                    Some(root) => {
+                        crate::workdir::sync_scope_workdir(root, || handle_ipc(msg, &ctx))
+                    }
+                    None => handle_ipc(msg, &ctx),
+                };
             }
             Ok(Message::Close(_)) | Err(_) => break,
             _ => {} // ignore Ping/Pong/Binary for now
@@ -4081,8 +4380,8 @@ mod tests {
         }
 
         std::env::set_var("THCLAWS_SERVE_TOKEN", "host-secret");
+        assert_eq!(status(&app, "/", None).await, StatusCode::OK);
         for uri in [
-            "/",
             "/ws",
             "/bots",
             "/bots/research",
@@ -4283,8 +4582,8 @@ mod tests {
         }
 
         std::env::set_var("THCLAWS_SERVE_TOKEN", "route-secret");
+        assert_eq!(status(&app, "GET", "/", None).await, StatusCode::OK);
         for (m, u) in [
-            ("GET", "/"),
             ("GET", "/ws"),
             ("POST", "/upload"),
             ("GET", "/file-asset/no-such-file"),
@@ -4343,6 +4642,74 @@ mod tests {
         }
     }
 
+    /// #3: a token handed over in-process wins over the env, and a loopback
+    /// serve with neither mints one instead of accepting every local process.
+    #[test]
+    fn loopback_serve_mints_a_token_unless_one_is_configured() {
+        let _g = crate::kms::test_env_lock();
+        let keys = [
+            "THCLAWS_SERVE_TOKEN",
+            "THCLAWS_SERVE_BEHIND_PROXY",
+            "THCLAWS_HOSTED",
+            "KUBERNETES_SERVICE_HOST",
+        ];
+        let prev: Vec<_> = keys.iter().map(|k| std::env::var(k).ok()).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let public: SocketAddr = "0.0.0.0:0".parse().unwrap();
+
+        crate::api_v1::guard::set_serve_token(None);
+        assert!(ensure_loopback_token(&public, false).is_none());
+        assert!(ensure_loopback_token(&lo, true).is_none());
+        assert!(serve_token().is_none());
+        let minted = ensure_loopback_token(&lo, false).expect("minted");
+        assert_eq!(serve_token().as_deref(), Some(minted.as_str()));
+        assert!(!serve_token_ok(&axum::http::HeaderMap::new(), None));
+        assert!(serve_token_ok(
+            &axum::http::HeaderMap::new(),
+            Some(&format!("token={minted}"))
+        ));
+        assert!(
+            ensure_loopback_token(&lo, false).is_none(),
+            "one per launch"
+        );
+
+        std::env::set_var("THCLAWS_SERVE_TOKEN", "from-env");
+        assert_eq!(serve_token().as_deref(), Some(minted.as_str()));
+        crate::api_v1::guard::set_serve_token(None);
+        assert_eq!(serve_token().as_deref(), Some("from-env"));
+        assert!(ensure_loopback_token(&lo, false).is_none());
+        std::env::remove_var("THCLAWS_SERVE_TOKEN");
+
+        std::env::set_var("THCLAWS_SERVE_BEHIND_PROXY", "1");
+        assert!(ensure_loopback_token(&lo, false).is_none());
+
+        crate::api_v1::guard::set_serve_token(None);
+        for (k, v) in keys.iter().zip(prev) {
+            match v {
+                Some(x) => std::env::set_var(k, x),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_browser_origin_counts_as_a_browser() {
+        let with = |o: Option<&str>| {
+            let mut h = axum::http::HeaderMap::new();
+            if let Some(o) = o {
+                h.insert(axum::http::header::ORIGIN, o.parse().unwrap());
+            }
+            browser_client(&h)
+        };
+        assert!(with(Some("http://127.0.0.1:8443")));
+        assert!(!with(None));
+        assert!(!with(Some("null")));
+        assert!(!with(Some("  ")));
+    }
+
     /// so "no token configured" must behave exactly as before.
     #[test]
     fn serve_bearer_is_opt_in_and_accepts_header_or_query() {
@@ -4382,6 +4749,96 @@ mod tests {
             "Bearer s3cret-valuf".parse().unwrap(),
         );
         assert!(!serve_token_ok(&bad, None));
+
+        // Cookie form — set after `?token=` so a gui-shell's relative assets
+        // load; named per port so two servers on one host don't collide.
+        // The cookie is a digest and opens gui-shell asset GETs only; it is
+        // never a credential for the API, uploads or a WebSocket.
+        let digest = asset_cookie_value("s3cret-value");
+        assert_ne!(digest, "s3cret-value");
+        let req = |method: &str, path: &str, host: &str, cookie: &str, upgrade: bool| {
+            let mut b = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(axum::http::header::HOST, host)
+                .header(axum::http::header::COOKIE, cookie);
+            if upgrade {
+                b = b.header(axum::http::header::UPGRADE, "websocket");
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let good = format!("a=1; thclaws_serve_8460={digest}");
+        assert!(cookie_asset_ok(&req(
+            "GET",
+            "/gui-shell/x/style.css",
+            "box:8460",
+            &good,
+            false
+        )));
+        assert!(!cookie_asset_ok(&req(
+            "GET",
+            "/gui-shell/x/style.css",
+            "box:8470",
+            &good,
+            false
+        )));
+        assert!(!cookie_asset_ok(&req(
+            "GET",
+            "/api/egress",
+            "box:8460",
+            &good,
+            false
+        )));
+        assert!(!cookie_asset_ok(&req(
+            "POST",
+            "/gui-shell/x/a",
+            "box:8460",
+            &good,
+            false
+        )));
+        assert!(!cookie_asset_ok(&req(
+            "GET",
+            "/gui-shell/x/a",
+            "box:8460",
+            &good,
+            true
+        )));
+        assert!(!cookie_asset_ok(&req(
+            "GET",
+            "/gui-shell/x/a",
+            "box:8460",
+            "thclaws_serve_8460=s3cret-value",
+            false
+        )));
+        assert!(public_index(&req("GET", "/", "box:8460", "", false)));
+        assert!(!public_index(&req("GET", "/", "box:8460", "", true)));
+        assert!(!public_index(&req("POST", "/", "box:8460", "", false)));
+        assert!(!public_index(&req("GET", "/ws", "box:8460", "", false)));
+        assert!(!public_index(&req(
+            "GET",
+            "/api/egress",
+            "box:8460",
+            "",
+            false
+        )));
+        let mut ck = axum::http::HeaderMap::new();
+        ck.insert(axum::http::header::COOKIE, good.parse().unwrap());
+        assert!(!serve_token_ok(&ck, None));
+        let mut old = axum::http::HeaderMap::new();
+        old.insert(
+            axum::http::header::COOKIE,
+            "thclaws_serve_8460=s3cret-value".parse().unwrap(),
+        );
+        assert!(raw_cookie_present(
+            &old,
+            "thclaws_serve_8460",
+            "s3cret-value"
+        ));
+        assert!(!raw_cookie_present(
+            &ck,
+            "thclaws_serve_8460",
+            "s3cret-value"
+        ));
 
         // Query form — a browser WebSocket cannot set headers.
         assert!(serve_token_ok(
