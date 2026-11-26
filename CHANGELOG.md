@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.157.0] — 2026-11-24
+
+A release for people who run an AIServer Suite: its nine capabilities get a built-in shell, and the chat composer gains a voice mode.
+
+### Added
+
+- **A built-in AI Server shell for an AIServer Suite.** It covers LLM, OCR, TTS, ASR, image, video, 3D, music and RAG through the Suite API v1. The shell shows only where thClaws reaches a Suite: on the box itself, in an Enterprise workspace, or with a Suite set in Settings. The engine makes each call and holds the key, so no key reaches the page.
+- **Settings → AI Server Suite connects a Suite on another machine.** Enter its address and key, then press Test. Its models join the model list without replacing a LiteLLM endpoint you already set, and models the Suite reports as not loaded are left out.
+- **Voice mode in the chat composer, on a Suite.** Hold the mic to talk. With the speaker on, the reply is read aloud as one stream and stops when you send a new message, press the mic or turn the speaker off. A voice turn asks the model for a short spoken answer, and a picker beside the voice sets whether Thai replies end in ค่ะ or ครับ. Without a Suite the composer shows no voice buttons.
+- **New models in the catalogue**, among them `claude-fable-5-2`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gemini-4-hydrogen`, `gemini-4-neon`, `qwen4-max`, `kimi-k3.1-pro` and `glm-5.4`.
+
+### Fixed
+
+- **File previews load when thClaws is served under a path prefix.** The PDF preview asked for its file at the site root and came back empty.
+
+### Changed
+
+- **`lopdf` is bumped from 0.31 to 0.42** ([#229](https://github.com/thClaws/thClaws/pull/229)).
+- **The macOS app declares why it asks for the microphone**, so the system prompt appears the first time you use voice mode.
+
+## [0.156.0] — 2026-11-13
+
+A fix for agents whose subagents or scripts pinned a model that's no longer offered.
+
+### Fixed
+
+- **A subagent's pinned `model:` falls back to the session model on cloud workspaces when the gateway doesn't serve that provider.** Before, a cloud workspace counted its placeholder provider key as usable. Every call to the pinned provider failed with 401, as the research agent's planner, searcher and fetcher did once DeepSeek was withdrawn. The desktop is unchanged: a provider you have a key for is still honoured.
+
+### Added
+
+- **Bash commands see the calling agent's model as `THCLAWS_MODEL`.** Agent scripts that call an LLM themselves can follow the model the user picked instead of hard-coding one.
+
+## [0.155.0] — 2026-11-12
+
+A security fix for Bash confinement on Linux, plus an opt-in web search backend.
+
+### Security
+
+- **Bash is confined again on Linux hosts that block unprivileged user namespaces**, such as Ubuntu 24.04 and DGX Spark/Station. Two things combined to leave Bash commands and hooks running with the user's full rights, with only the "No OS sandbox on this host" warning:
+  - The Landlock probe ran its helper with piped stdio. `/dev/stdout` and `/dev/stderr` then pointed at a pipe, Landlock refused a rule on it, and the whole ruleset failed.
+  - The bubblewrap fallback is blocked by AppArmor on those hosts.
+
+  Landlock now skips pipe and socket paths, so the workspace sandbox enforces there.
+
+### Added
+
+- **Keenable as an opt-in WebSearch backend** ([#235](https://github.com/thClaws/thClaws/pull/235), thanks @KGKallasmaa). It joins the `auto` chain only when `KEENABLE_API_KEY` is set. With `searchEngine: "keenable"` it uses Keenable's key-free endpoint if no key is set.
+
+## [0.154.0] — 2026-11-12
+
+A small release. It fixes chat-bridge approvals ([#236](https://github.com/thClaws/thClaws/issues/236)) and brings every thClaws install onto the same version.
+
+### Fixed
+
+- **Connecting LINE, Telegram or Messenger in the desktop app keeps an explicit `permissions: auto`** ([#236](https://github.com/thClaws/thClaws/issues/236)). The bridge used to switch every session to approvals-in-the-chat, so a project set to auto got an approval prompt in the chat for every tool. Now only an explicit `"permissions": "auto"` in `.thclaws/settings.json` stays auto. Without it, approvals still go to the chat. The headless bots already behaved this way (#160).
+
 ## [0.153.0] — 2026-11-06
 
 A release for agent payments and for hardening the GUI, browser and `--serve` paths. It also makes `thclaws -p` reproducible and machine-readable, and fixes how reasoning, cookies, uploads and spreadsheets behave.
