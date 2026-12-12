@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reserve native `/agent/run` sessions before reading history across sync, SSE and callback modes, using a canonical process-shared turn lease. Concurrent calls to the same session return `409 session_busy` before execution; lease ownership releases on completion, cancellation or process exit.
+- Disclose agent history-write acknowledgement separately from execution outcome with `turn_id` and `history_persistence` in sync/callback results and an SSE persistence event before `[DONE]`. A save failure preserves successful output, reports unconfirmed history and never replays the turn.
+
 ## [0.159.0] — 2026-12-02
 
 A release for documents: the office apps move to newer versions, and the Thai clean-up they get can now run on its own.

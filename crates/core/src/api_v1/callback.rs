@@ -75,6 +75,8 @@ impl CallbackTarget {
 /// are fine, but renames/removals are breaking changes for receivers.
 #[derive(Serialize, Clone, Debug)]
 pub struct CallbackPayload {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<super::agent::AgentSessionReceipt>,
     pub run_id: String,
     /// `"succeeded"` | `"failed"` | `"cancelled"` (cancelled reserved
     /// for a future cancel endpoint).
@@ -129,6 +131,7 @@ impl CallbackPayload {
     /// so we leave it empty.
     pub fn panic_payload(run_id: &str, started_at: DateTime<Utc>) -> Self {
         Self {
+            agent_session: None,
             run_id: run_id.into(),
             status: "failed",
             finish_reason: "error".into(),
@@ -169,6 +172,7 @@ impl CallbackPayload {
                     })
                     .unwrap_or_default();
                 Self {
+                    agent_session: None,
                     run_id: run_id.into(),
                     status: if finish_reason == "error" {
                         "failed"
@@ -188,6 +192,7 @@ impl CallbackPayload {
                 }
             }
             Err(e) => Self {
+                agent_session: None,
                 run_id: run_id.into(),
                 status: "failed",
                 finish_reason: "error".into(),
@@ -404,6 +409,7 @@ mod tests {
             idempotency_key: "run-42".into(),
         };
         let payload = CallbackPayload {
+            agent_session: None,
             run_id: "run-42".into(),
             status: "succeeded",
             finish_reason: "stop".into(),
@@ -519,6 +525,7 @@ mod tests {
     #[test]
     fn payload_serializes_idempotency_friendly() {
         let p = CallbackPayload {
+            agent_session: None,
             run_id: "r1".into(),
             status: "succeeded",
             finish_reason: "stop".into(),

@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::convert::Infallible;
 
@@ -55,7 +55,7 @@ pub struct AgentRunRequest {
     pub model: Option<String>,
     /// Session id for multi-turn continuation. When set, the handler
     /// loads the session JSONL from
-    /// `<workspace_dir>/.thclaws/sessions/<session_id>.jsonl`,
+    /// `<workspace_dir>/.thclaws/state/sessions/<session_id>.jsonl`,
     /// hydrates the agent's history from it, runs the new turn, and
     /// persists the updated history back to the same file. When unset,
     /// a fresh session is created and the new id is returned in the
@@ -88,6 +88,47 @@ pub struct AgentRunRequest {
     /// when the run finishes.
     #[serde(default)]
     pub x_callback: Option<XCallback>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryPersistence {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
+}
+
+impl HistoryPersistence {
+    fn unconfirmed(error: &'static str) -> Self {
+        Self {
+            status: "unconfirmed",
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentSessionReceipt {
+    pub session_id: String,
+    pub turn_id: String,
+    pub history_persistence: HistoryPersistence,
+}
+
+#[derive(Debug)]
+struct ResolvedSession {
+    session: crate::session::Session,
+    store: crate::session::SessionStore,
+    lease: crate::session::SessionTurnLease,
+    turn_id: String,
+}
+
+impl ResolvedSession {
+    fn receipt(&self, history_persistence: HistoryPersistence) -> AgentSessionReceipt {
+        AgentSessionReceipt {
+            session_id: self.session.id.clone(),
+            turn_id: self.turn_id.clone(),
+            history_persistence,
+        }
+    }
 }
 
 fn default_stream() -> bool {
@@ -151,8 +192,8 @@ async fn agent_run_sync(
     workspace_dir: std::path::PathBuf,
 ) -> Result<Response, Response> {
     let model = effective_config(&req).model;
-    let (session, store) = resolve_session(&workspace_dir, req.session_id.as_deref(), &model)?;
-    let (outcome, session_id) = run_outcome_with_session(&req, &workspace_dir, session, &store)
+    let resolved = resolve_session(&workspace_dir, req.session_id.as_deref(), &model)?;
+    let (outcome, receipt) = run_outcome_with_session(&req, &workspace_dir, resolved)
         .await
         .map_err(|e| {
             let msg = format!("{e}");
@@ -167,7 +208,9 @@ async fn agent_run_sync(
     Ok(Json(json!({
         "model": model,
         "workspace_dir": workspace_dir.display().to_string(),
-        "session_id": session_id,
+        "session_id": receipt.session_id,
+        "turn_id": receipt.turn_id,
+        "history_persistence": receipt.history_persistence,
         "summary": outcome.text,
         "stop_reason": outcome.stop_reason,
         "iterations": outcome.iterations,
@@ -189,8 +232,12 @@ async fn agent_run_stream(
     workspace_dir: std::path::PathBuf,
 ) -> Result<Response, Response> {
     let config = effective_config(&req);
-    let (session, store) =
-        resolve_session(&workspace_dir, req.session_id.as_deref(), &config.model)?;
+    let ResolvedSession {
+        session,
+        store,
+        lease,
+        turn_id,
+    } = resolve_session(&workspace_dir, req.session_id.as_deref(), &config.model)?;
     let session_id_for_event = session.id.clone();
     let runtime = build_runtime_for_workspace(&config, &workspace_dir, req.system.as_deref())
         .await
@@ -216,12 +263,13 @@ async fn agent_run_stream(
         let runtime = runtime;
         let mut session = session;
         let store = store;
+        let lease = lease;
 
         // Surface the session id up-front so the client knows which id
         // to pass on the next call (continuation or fresh-id echo).
         yield Ok::<_, Infallible>(named_event(
             "session",
-            json!({ "id": session_id_for_event }),
+            json!({ "id": session_id_for_event, "turn_id": turn_id }),
         ));
 
         let mut turn = Box::pin(runtime.agent.run_turn(prompt));
@@ -297,16 +345,13 @@ async fn agent_run_stream(
             }
         }
 
-        // Persist the turn's updated history before the terminal
-        // sentinel so a client that disconnects on `[DONE]` and then
-        // reconnects with the same session_id sees the just-finished
-        // turn. Save errors are logged but never abort the stream —
-        // the response already reached the client.
         session.sync(runtime.agent.history_snapshot());
-        if let Err(e) = store.save(&mut session) {
-            eprintln!("[api_v1] session save failed for {}: {e}", session.id);
-        }
+        let history_persistence = persist_history(&store, &mut session, &turn_id);
         snapshot_collect_files(collect_patterns.as_deref(), &ws_for_snapshot, &session.id);
+        drop(lease);
+        yield Ok(named_event("history_persistence", json!(AgentSessionReceipt {
+            session_id: session.id.clone(), turn_id, history_persistence,
+        })));
 
         if !emitted_error {
             // Terminal sentinel — clients can use this as an unambiguous
@@ -339,9 +384,11 @@ async fn agent_run_async(
     // for the response. 404 surfaces here on a stale session id rather
     // than disappearing into the callback path.
     let effective_model = effective_config(&req).model;
-    let (session, store) =
-        resolve_session(&workspace_dir, req.session_id.as_deref(), &effective_model)?;
-    let session_id_for_ack = session.id.clone();
+    let resolved = resolve_session(&workspace_dir, req.session_id.as_deref(), &effective_model)?;
+    let session_id_for_ack = resolved.session.id.clone();
+    let turn_id_for_ack = resolved.turn_id.clone();
+    let failed_receipt = resolved.receipt(HistoryPersistence::unconfirmed("turn_failed"));
+    let panic_receipt = failed_receipt.clone();
 
     let run_id = target.run_id.clone();
     let model = req.model.clone().unwrap_or_default();
@@ -353,11 +400,14 @@ async fn agent_run_async(
     let workspace_for_task = workspace_dir.clone();
     let req_for_task = req;
     let handle = tokio::spawn(async move {
-        let outcome = run_outcome_with_session(&req_for_task, &workspace_for_task, session, &store)
-            .await
-            .map(|(o, _id)| o);
-        let payload =
+        let (outcome, receipt) =
+            match run_outcome_with_session(&req_for_task, &workspace_for_task, resolved).await {
+                Ok((outcome, receipt)) => (Ok(outcome), receipt),
+                Err(error) => (Err(error), failed_receipt),
+            };
+        let mut payload =
             CallbackPayload::from_outcome(&run_id_for_task, &model_for_task, started_at, outcome);
+        payload.agent_session = Some(receipt);
         deliver(&target_for_task, &payload).await;
     });
 
@@ -371,7 +421,8 @@ async fn agent_run_async(
                     "[api_v1] agent_run async callback_failed run_id={} reason=task_panicked",
                     watch_run_id
                 );
-                let payload = CallbackPayload::panic_payload(&watch_run_id, started_at);
+                let mut payload = CallbackPayload::panic_payload(&watch_run_id, started_at);
+                payload.agent_session = Some(panic_receipt);
                 deliver(&watch_target, &payload).await;
             }
             Err(join_err) => {
@@ -388,6 +439,7 @@ async fn agent_run_async(
         Json(json!({
             "run_id": run_id,
             "session_id": session_id_for_ack,
+            "turn_id": turn_id_for_ack,
             "status": "accepted",
             "model": model,
             "workspace_dir": workspace_dir.display().to_string(),
@@ -400,7 +452,7 @@ async fn agent_run_async(
 
 /// Resolve the session for this turn — either load an existing one
 /// (when `session_id` is supplied) or mint a new one. Sessions live at
-/// `<workspace_dir>/.thclaws/sessions/<id>.jsonl` (project-scoped so a
+/// `<workspace_dir>/.thclaws/state/sessions/<id>.jsonl` (project-scoped so a
 /// pod / employee instance keeps its conversation history alongside
 /// the workspace it serves). 404 when an id is supplied but no file
 /// exists — never silently creates a new session under the caller's
@@ -409,44 +461,112 @@ fn resolve_session(
     workspace_dir: &std::path::Path,
     session_id: Option<&str>,
     model: &str,
-) -> Result<(crate::session::Session, crate::session::SessionStore), Response> {
-    let store_root = workspace_dir
-        .join(".thclaws")
-        .join("state")
-        .join("sessions");
-    let store = crate::session::SessionStore::new(store_root);
-    match session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => match store.load(id) {
-            Ok(session) => Ok((session, store)),
-            Err(e) => Err((
+) -> Result<ResolvedSession, Response> {
+    let store = crate::session::SessionStore::new(workspace_dir.join(".thclaws/state/sessions"));
+    let requested = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let fresh =
+        crate::session::Session::new(model.to_string(), workspace_dir.display().to_string());
+    let id = requested.unwrap_or(&fresh.id);
+    crate::session::SessionStore::validate_id(id).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(OpenAiError::invalid_request(
+                error.to_string(),
+                "invalid_session_id",
+            )),
+        )
+            .into_response()
+    })?;
+    let lease = store
+        .try_turn_lease(id)
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(OpenAiError::server_error(format!(
+                    "could not reserve session: {error}"
+                ))),
+            )
+                .into_response()
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(OpenAiError::invalid_request(
+                    "session already has an active turn",
+                    "session_busy",
+                )),
+            )
+                .into_response()
+        })?;
+    // Read only after reserving: append safety alone cannot prevent stale-context turns.
+    let session = if let Some(id) = requested {
+        store.load(id).map_err(|error| {
+            (
                 StatusCode::NOT_FOUND,
                 Json(OpenAiError::invalid_request(
-                    format!("session '{id}' not found in workspace: {e}"),
+                    format!("session '{id}' not found in workspace: {error}"),
                     "session_not_found",
                 )),
             )
-                .into_response()),
+                .into_response()
+        })?
+    } else {
+        fresh
+    };
+    if !lease.covers(&store, &session.id).unwrap_or(false) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(OpenAiError::invalid_request(
+                "session header does not match the reserved session",
+                "session_identity_mismatch",
+            )),
+        )
+            .into_response());
+    }
+    Ok(ResolvedSession {
+        session,
+        store,
+        lease,
+        turn_id: format!("turn-{}", uuid::Uuid::new_v4()),
+    })
+}
+
+fn persist_history(
+    store: &crate::session::SessionStore,
+    session: &mut crate::session::Session,
+    turn_id: &str,
+) -> HistoryPersistence {
+    match store.save(session) {
+        Ok(_) => HistoryPersistence {
+            status: "saved",
+            error: None,
         },
-        None => Ok((
-            crate::session::Session::new(model.to_string(), workspace_dir.display().to_string()),
-            store,
-        )),
+        Err(error) => {
+            eprintln!(
+                "[api_v1] session save unconfirmed session_id={} turn_id={turn_id}: {error}",
+                session.id
+            );
+            HistoryPersistence::unconfirmed("history_save_failed")
+        }
     }
 }
 
 /// One turn against an already-resolved session. Sets the session's
 /// history onto the agent, runs the turn, then syncs new messages back
-/// onto the session and persists. Save failures are logged but don't
-/// fail the request — the turn already produced a response and the
-/// caller has it in hand. Returns the session id the caller should
-/// pass on the next call (same id either way; surfaced here so each
-/// handler can echo it without re-resolving).
+/// onto the session and attempts to save while still owning the lease.
+/// Execution and history persistence are independent facts: a save error
+/// never replays a turn whose tools may already have had effects.
 async fn run_outcome_with_session(
     req: &AgentRunRequest,
     workspace_dir: &std::path::Path,
-    mut session: crate::session::Session,
-    store: &crate::session::SessionStore,
-) -> crate::error::Result<(AgentTurnOutcome, String)> {
+    resolved: ResolvedSession,
+) -> crate::error::Result<(AgentTurnOutcome, AgentSessionReceipt)> {
+    let ResolvedSession {
+        mut session,
+        store,
+        lease: _lease,
+        turn_id,
+    } = resolved;
     let config = effective_config(req);
     let runtime =
         build_runtime_for_workspace(&config, workspace_dir, req.system.as_deref()).await?;
@@ -454,11 +574,16 @@ async fn run_outcome_with_session(
     let turn = runtime.agent.run_turn(req.prompt.clone());
     let outcome = collect_agent_turn(turn).await?;
     session.sync(runtime.agent.history_snapshot());
-    if let Err(e) = store.save(&mut session) {
-        eprintln!("[api_v1] session save failed for {}: {e}", session.id);
-    }
+    let history_persistence = persist_history(&store, &mut session, &turn_id);
     snapshot_collect_files(req.collect_files.as_deref(), workspace_dir, &session.id);
-    Ok((outcome, session.id))
+    Ok((
+        outcome,
+        AgentSessionReceipt {
+            session_id: session.id,
+            turn_id,
+            history_persistence,
+        },
+    ))
 }
 
 /// job-artifacts: freeze the run's declared outputs at completion. Never
@@ -611,11 +736,11 @@ mod tests {
     #[test]
     fn resolve_session_mints_new_when_id_absent() {
         let dir = tempfile::tempdir().unwrap();
-        let (session, _store) = resolve_session(dir.path(), None, "claude-sonnet-4-6")
+        let resolved = resolve_session(dir.path(), None, "claude-sonnet-4-6")
             .expect("fresh session creation should succeed");
-        assert!(session.id.starts_with("sess-"));
-        assert_eq!(session.model, "claude-sonnet-4-6");
-        assert!(session.messages.is_empty());
+        assert!(resolved.session.id.starts_with("sess-"));
+        assert_eq!(resolved.session.model, "claude-sonnet-4-6");
+        assert!(resolved.session.messages.is_empty());
     }
 
     #[test]
@@ -632,9 +757,9 @@ mod tests {
         let seed_id = seed.id.clone();
         store.save(&mut seed).unwrap();
 
-        let (session, _store) = resolve_session(dir.path(), Some(&seed_id), "claude-sonnet-4-6")
+        let resolved = resolve_session(dir.path(), Some(&seed_id), "claude-sonnet-4-6")
             .expect("existing session should load");
-        assert_eq!(session.id, seed_id);
+        assert_eq!(resolved.session.id, seed_id);
     }
 
     #[tokio::test]
@@ -645,5 +770,394 @@ mod tests {
         // Map back through axum's Response — we only need to verify the
         // status; OpenAiError shape is covered by the chat tests.
         assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn seed_session(workspace: &std::path::Path) -> String {
+        let store = crate::session::SessionStore::new(workspace.join(".thclaws/state/sessions"));
+        let mut seed = crate::session::Session::new("oai/test", workspace.display().to_string());
+        seed.messages
+            .push(crate::types::Message::user("initial history"));
+        store.save(&mut seed).unwrap();
+        seed.id
+    }
+
+    #[test]
+    fn resolve_reserves_before_load_and_next_turn_reads_latest_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed_session(dir.path());
+        let mut first = resolve_session(dir.path(), Some(&id), "oai/test").unwrap();
+        assert_eq!(first.session.messages.len(), 1);
+        assert_eq!(
+            resolve_session(dir.path(), Some(&id), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        first
+            .session
+            .messages
+            .push(crate::types::Message::assistant("first completed"));
+        assert_eq!(
+            persist_history(&first.store, &mut first.session, &first.turn_id).status,
+            "saved"
+        );
+        // Even after writing, no second execution begins until the owner exits.
+        assert_eq!(
+            resolve_session(dir.path(), Some(&id), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let first_id = first.turn_id.clone();
+        drop(first);
+        let next = resolve_session(dir.path(), Some(&id), "oai/test").unwrap();
+        assert_eq!(next.session.messages.len(), 2);
+        assert_ne!(first_id, next.turn_id);
+    }
+
+    #[test]
+    fn resolve_rejects_header_redirect_and_releases_its_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed_session(dir.path());
+        let root = dir.path().join(".thclaws/state/sessions");
+        std::fs::copy(root.join(format!("{id}.jsonl")), root.join("other.jsonl")).unwrap();
+        assert_eq!(
+            resolve_session(dir.path(), Some("other"), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let store = crate::session::SessionStore::new(root);
+        assert!(store.try_turn_lease("other").unwrap().is_some());
+    }
+
+    struct TestEnvironment {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        home: tempfile::TempDir,
+    }
+
+    impl TestEnvironment {
+        fn new(base: &str) -> Self {
+            let guard = crate::kms::test_env_lock();
+            let home = tempfile::tempdir().unwrap();
+            let config = home.path().join("config.json");
+            std::fs::write(&config, serde_json::to_vec(&AppConfig::default()).unwrap()).unwrap();
+            let replacements = [
+                ("HOME", home.path().to_string_lossy().to_string()),
+                ("THCLAWS_CONFIG", config.to_string_lossy().to_string()),
+                ("THCLAWS_DISABLE_KEYCHAIN", "1".into()),
+                ("OPENAI_COMPAT_BASE_URL", base.into()),
+                ("OPENAI_COMPAT_API_KEY", "fixture-only".into()),
+                (
+                    "THCLAWS_AGENT_WORKSPACE_ROOT",
+                    home.path().to_string_lossy().to_string(),
+                ),
+            ];
+            let vars = replacements
+                .iter()
+                .map(|(key, _)| (*key, std::env::var_os(key)))
+                .collect();
+            for (key, value) in replacements {
+                std::env::set_var(key, value);
+            }
+            Self {
+                _guard: guard,
+                vars,
+                home,
+            }
+        }
+        fn workspace(&self) -> std::path::PathBuf {
+            let path = self.home.path().join("workspace");
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TestEnvironment {
+        fn drop(&mut self) {
+            for (key, value) in &self.vars {
+                if let Some(value) = value {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct Completion {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_path: Option<std::path::PathBuf>,
+        delay: std::time::Duration,
+    }
+
+    impl wiremock::Respond for Completion {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(path) = &self.fail_path {
+                // The provider has been reached, so execution/history hydration happened.
+                // A directory at the actual JSONL path makes the subsequent real write fail.
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            }
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(self.delay)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(format!("data: {}\n\ndata: [DONE]\n\n", json!({
+                    "id":"fixture", "object":"chat.completion.chunk", "model":"test",
+                    "choices":[{"index":0,"delta":{"role":"assistant","content":"completed"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}
+                })))
+        }
+    }
+
+    fn request(workspace: &std::path::Path, id: &str, stream: bool) -> AgentRunRequest {
+        serde_json::from_value(json!({"prompt":"do one bounded turn","workspace_dir":workspace,"model":"oai/test","session_id":id,"stream":stream})).unwrap()
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn wait_for_calls(calls: &std::sync::atomic::AtomicUsize) {
+        for _ in 0..200 {
+            if calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("loopback provider was never called");
+    }
+
+    #[tokio::test]
+    async fn all_agent_modes_reject_concurrent_session_before_a_second_provider_call() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer,
+        };
+        let provider = MockServer::start().await;
+        let env = TestEnvironment::new(&provider.uri());
+        let workspace = env.workspace();
+        let id = seed_session(&workspace);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(Completion {
+                calls: calls.clone(),
+                fail_path: None,
+                delay: std::time::Duration::from_secs(1),
+            })
+            .mount(&provider)
+            .await;
+        let first_req = request(&workspace, &id, false);
+        let first = tokio::spawn(agent_run(AuthOk, Json(first_req)));
+        wait_for_calls(&calls).await;
+        for mode in ["sync", "sse", "callback"] {
+            let mut req = request(&workspace, &id, mode == "sse");
+            if mode == "callback" {
+                req.x_callback=Some(serde_json::from_value(json!({"url":format!("{}/callback",provider.uri()),"api_key":"fixture","run_id":"one"})).unwrap());
+            }
+            let error = agent_run(AuthOk, Json(req)).await.unwrap_err();
+            assert_eq!(error.status(), StatusCode::CONFLICT);
+            assert_eq!(response_json(error).await["error"]["code"], "session_busy");
+        }
+        let response = first.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["history_persistence"]["status"], "saved");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let resolved = resolve_session(&workspace, Some(&id), "oai/test").unwrap();
+        assert!(resolved.session.messages.len() >= 3);
+    }
+
+    #[tokio::test]
+    async fn executed_turns_disclose_real_history_write_failure_without_replay() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer,
+        };
+        for mode in ["sync", "sse", "callback"] {
+            let provider = MockServer::start().await;
+            let env = TestEnvironment::new(&provider.uri());
+            let workspace = env.workspace();
+            let id = seed_session(&workspace);
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let jsonl = workspace
+                .join(".thclaws/state/sessions")
+                .join(format!("{id}.jsonl"));
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(Completion {
+                    calls: calls.clone(),
+                    fail_path: Some(jsonl),
+                    delay: std::time::Duration::ZERO,
+                })
+                .mount(&provider)
+                .await;
+            Mock::given(path("/callback"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&provider)
+                .await;
+            let mut req = request(&workspace, &id, mode == "sse");
+            if mode == "callback" {
+                req.x_callback=Some(serde_json::from_value(json!({"url":format!("{}/callback",provider.uri()),"api_key":"fixture","run_id":"one"})).unwrap());
+            }
+            let response = agent_run(AuthOk, Json(req)).await.unwrap();
+            let receipt = if mode == "sse" {
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(text.contains("completed"));
+                assert!(
+                    text.find("event: result").unwrap()
+                        < text.find("event: history_persistence").unwrap()
+                );
+                assert!(
+                    text.find("event: history_persistence").unwrap()
+                        < text.find("data: [DONE]").unwrap()
+                );
+                let block = text.split("event: history_persistence\n").nth(1).unwrap();
+                serde_json::from_str::<serde_json::Value>(
+                    block
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap(),
+                )
+                .unwrap()
+            } else if mode == "callback" {
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                let ack = response_json(response).await;
+                let mut callback = None;
+                for _ in 0..200 {
+                    callback = provider
+                        .received_requests()
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|r| r.url.path() == "/callback");
+                    if callback.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let value: serde_json::Value =
+                    serde_json::from_slice(&callback.unwrap().body).unwrap();
+                assert_eq!(value["status"], "succeeded");
+                assert_eq!(value["summary"], "completed");
+                assert_eq!(value["turn_id"], ack["turn_id"]);
+                value
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let value = response_json(response).await;
+                assert_eq!(value["summary"], "completed");
+                value
+            };
+            assert_eq!(receipt["session_id"], id);
+            assert!(receipt["turn_id"].as_str().unwrap().starts_with("turn-"));
+            assert_eq!(receipt["history_persistence"]["status"], "unconfirmed");
+            assert_eq!(
+                receipt["history_persistence"]["error"],
+                "history_save_failed"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let store =
+                crate::session::SessionStore::new(workspace.join(".thclaws/state/sessions"));
+            assert!(store.try_turn_lease(&id).unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_unconsumed_sse_releases_lease_without_executing_provider() {
+        let provider = wiremock::MockServer::start().await;
+        let env = TestEnvironment::new(&provider.uri());
+        let workspace = env.workspace();
+        let id = seed_session(&workspace);
+        let response = agent_run(AuthOk, Json(request(&workspace, &id, true)))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_session(&workspace, Some(&id), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        drop(response);
+        assert!(resolve_session(&workspace, Some(&id), "oai/test").is_ok());
+        assert!(provider.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_active_sse_releases_lease_without_replaying_the_turn() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer,
+        };
+        let provider = MockServer::start().await;
+        let env = TestEnvironment::new(&provider.uri());
+        let workspace = env.workspace();
+        let id = seed_session(&workspace);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(Completion {
+                calls: calls.clone(),
+                fail_path: None,
+                delay: std::time::Duration::from_secs(10),
+            })
+            .mount(&provider)
+            .await;
+        let response = agent_run(AuthOk, Json(request(&workspace, &id, true)))
+            .await
+            .unwrap();
+        let reader =
+            tokio::spawn(
+                async move { axum::body::to_bytes(response.into_body(), 1024 * 1024).await },
+            );
+        wait_for_calls(&calls).await;
+        assert_eq!(
+            resolve_session(&workspace, Some(&id), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        let next = resolve_session(&workspace, Some(&id), "oai/test").unwrap();
+        assert_eq!(next.session.messages.len(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fresh_session_is_reserved_before_it_has_a_history_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = resolve_session(dir.path(), None, "oai/test").unwrap();
+        assert!(!first.store.path_for(&first.session.id).exists());
+        let id = first.session.id.clone();
+        assert_eq!(
+            resolve_session(dir.path(), Some(&id), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        drop(first);
+        assert_eq!(
+            resolve_session(dir.path(), Some(&id), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve_session(dir.path(), Some("../outside"), "oai/test")
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
