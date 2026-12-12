@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reserve native `/agent/run` sessions before reading history across sync, SSE and callback modes, using a canonical process-shared turn lease. Concurrent calls to the same session return `409 session_busy` before execution; lease ownership releases on completion, cancellation or process exit.
+- Disclose agent history-write acknowledgement separately from execution outcome with `turn_id` and `history_persistence` in sync/callback results and an SSE persistence event before `[DONE]`. A save failure preserves successful output, reports unconfirmed history and never replays the turn.
+
+## [0.159.0] — 2026-12-02
+
+A release for documents: the office apps move to newer versions, and the Thai clean-up they get can now run on its own.
+
+### Added
+
+- **`thclaws office-fixup <file>...`** runs the same Thai clean-up on a .docx, .xlsx or .pptx that thClaws applies after an office app saves one: line spacing, the Thai font in slides, spelling marks hidden in Word, and Excel text stored in each cell. It needs no settings or keys and prints `fixed` or `unchanged` for each file, so other tools on the same machine (such as an AIServer Suite) can use it.
+- **New models in the catalogue**, among them `stepfun/step-5`, `amazon/ergo-1.0` and `inclusionai/ling-3.2-air` through OpenRouter.
+
+### Changed
+
+- **Newer office apps in the hosted image:** WordCraft 0.19.1, GridCraft 0.20.0 and DeckCraft 0.20.0, the same versions as the AIServer Suite. The Thai checks pass on them.
+- **A new slide deck no longer starts with an empty slide.** The model now writes the title on the slide a new deck already has instead of adding another one in front of it.
+
+### Security
+
+- **`ed25519-dalek` 3**, which brings `curve25519-dalek` 5.1 (RUSTSEC-2026-0620). It is used to check signed Enterprise policies and identity headers.
+
+## [0.158.0] — 2026-11-27
+
+A release for people who run thClaws on an AIServer Suite: image, video and speech now use the box's own models, in chat and in Media Studio.
+
+### Added
+
+- **Media on the AIServer Suite's own models.** On the box, image generation uses Z-Image Turbo and Qwen-Image 2.1, image to image goes to the Suite's compose and refine, video uses its LTX model, and speech uses its voices. Nothing needs setting up: thClaws finds the Suite and makes the local models the default. With the box's cloud switch off, only the local models are offered. A Suite set in Settings on another machine adds its models to the list without changing the default.
+- **Media Studio lists what the Suite offers.** Local models come first, marked "(ในเครื่อง)", and the speech voice list shows the box's voices. A Generate that runs on the box's own models no longer asks for approval.
+- **Pick a picture from the Media Studio gallery to edit or animate.** Right-click an image, use the ⋯ button on it, or open it and press Edit or To video; the mode switches and the source is filled in.
+- **The media tools are on in chat on an AIServer box** without a setting.
+- **New models in the catalogue**, among them `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `solar-mini-4-5` and `mimo-v2.6-flash-mopd`.
+
+### Fixed
+
+- **A generated picture shows in the chat.** The image tool now hands the model the line that displays it; a small local model used to answer "here it is" with nothing to see.
+
 ## [0.157.0] — 2026-11-24
 
 A release for people who run an AIServer Suite: its nine capabilities get a built-in shell, and the chat composer gains a voice mode.

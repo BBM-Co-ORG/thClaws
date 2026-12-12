@@ -65,7 +65,7 @@ Content-Type: application/json
 | `workspace_dir` | string | no | Absolute path. Daemon's `SkillStore::discover_in` reads `<dir>/.claude/skills/` + `<dir>/.thclaws/skills/`. Rejected with 400 if relative, missing, or outside `THCLAWS_AGENT_WORKSPACE_ROOT` when that env is set. **Optional**: when omitted or empty, the daemon falls back to its own CWD. A single-purpose pod leaves it off; an orchestrator driving many workspaces from one daemon supplies it. |
 | `system` | string | no | Appended to thClaws's default system prompt. Does NOT replace the default — the default carries the tool-aware scaffolding the agent needs. |
 | `model` | string | no | Override the daemon's configured default. Routes via the same `ProviderKind::detect` logic the chat endpoint uses. |
-| `session_id` | string | no | Reserved for session resume across turns. Phase A on the server accepts but does not yet persist; phase B/C will. |
+| `session_id` | string | no | Continue a saved session in `<workspace>/.thclaws/state/sessions/`. Omit for a fresh id. Unknown ids return 404; a session already executing returns 409 before loading history or invoking a provider. |
 | `stream` | bool | no | `true` (default) → SSE response. `false` → wait for completion, return one JSON. Ignored when `x_callback` is present (async always returns 202). |
 | `temperature` | float | no | Forwarded to the provider when honored. |
 | `max_tokens` | u32 | no | Per-turn output ceiling. |
@@ -108,6 +108,9 @@ Content-Type: application/json
 {
   "model": "claude-sonnet-4-6",
   "workspace_dir": "/abs/path/to/agent/workspace",
+  "session_id": "sess-...",
+  "turn_id": "turn-...",
+  "history_persistence": {"status": "saved"},
   "summary": "...",
   "stop_reason": "stop",
   "iterations": 3,
@@ -160,6 +163,7 @@ data: [DONE]
 
 | Event | When | Payload |
 |---|---|---|
+| `session` | Before execution | `{id: session_id, turn_id}` |
 | `text` | Assistant text delta | `{delta: string}` |
 | `thinking` | Reasoning-model `<think>` deltas | `{delta: string}` |
 | `tool_use_start` | Tool about to be called | `{id, name, input}` |
@@ -168,11 +172,11 @@ data: [DONE]
 | `skill_invoked` | The `Skill` tool was called | `{id, name: "Skill", input}` |
 | `skill_invoked_result` | `Skill` returned | `{id, name: "Skill", status, output}` |
 | `usage` | Final token counts | `{prompt_tokens, completion_tokens, cached_input_tokens?, cache_creation_input_tokens?, reasoning_output_tokens?}` |
-| `result` | Turn complete (terminal) | `{model, stop_reason}` |
+| `result` | Execution finished; history not yet confirmed | `{model, stop_reason}` |
+| `history_persistence` | After the save attempt, before `[DONE]` | `{session_id, turn_id, history_persistence: {status, error?}}` |
 | `error` | Mid-stream failure (terminal) | `{message: string}` |
 
-Terminal sentinel: `data: [DONE]` follows `result`. When `error` is
-emitted the stream closes immediately without `[DONE]`.
+Terminal sentinel: `data: [DONE]` follows `history_persistence` on successful execution, including when its history save is unconfirmed. After an execution `error`, the server attempts to save the partial history and can emit `history_persistence`, then closes without `[DONE]`. A disconnect before the persistence receipt leaves its status unknown to the caller.
 
 Skill invocations are tool calls under the hood (the registered
 `Skill` tool). The endpoint detects `name === "Skill"` on
@@ -190,6 +194,8 @@ the same `{url, api_key, run_id}` and thClaws will:
    ```json
    {
      "run_id": "01J9PQ8R…",
+     "session_id": "sess-...",
+     "turn_id": "turn-...",
      "status": "accepted",
      "model": "claude-sonnet-4-6",
      "workspace_dir": "/abs/path/to/agent/workspace"
@@ -198,7 +204,7 @@ the same `{url, api_key, run_id}` and thClaws will:
 2. Run the agentic loop on a detached tokio task.
 3. POST the terminal payload to `x_callback.url` (same
    `CallbackPayload` shape as the chat endpoint — receivers built for
-   `/v1/chat/completions` x_callback work unchanged).
+   `/v1/chat/completions` x_callback work unchanged). Agent callbacks additionally carry `session_id`, the same `turn_id` as the ACK, and `history_persistence`. A successful execution with an unconfirmed save still has `status: "succeeded"`; these are independent facts.
 
 Retry policy (3 attempts over ~90s), JWT verification semantics, and
 the `idempotency_key` field are identical to the chat endpoint.
@@ -209,6 +215,10 @@ the `idempotency_key` field are identical to the chat endpoint.
 |---|---|---|
 | `400` | `invalid_workspace_dir` | Path is relative / missing / outside `THCLAWS_AGENT_WORKSPACE_ROOT`. |
 | `400` | `invalid_x_callback` | Malformed `x_callback` envelope. |
+| `400` | `invalid_session_id` | Invalid session id; no execution. |
+| `400` | `session_identity_mismatch` | Stored header redirects to a different session than the reserved file; no execution. |
+| `404` | `session_not_found` | Supplied session has no readable saved history. |
+| `409` | `session_busy` | Another agent turn owns this canonical session; no provider call or callback task starts for the rejected request. |
 | `401` | `invalid_api_key` | Bearer token mismatch. |
 | `404` | (no body) | `THCLAWS_API_TOKEN` unset — API disabled. |
 | `500` | `internal_server_error` | Provider failure, agent panic, etc. |
@@ -216,6 +226,18 @@ the `idempotency_key` field are identical to the chat endpoint.
 Mid-stream failures land as an `event: error` in the SSE response,
 not as an HTTP status — by that point response headers have already
 been flushed.
+
+## Session ownership and history-save receipts
+
+Sync, SSE and async agent runs reserve the canonical workspace/session **before reading history**, and keep ownership through execution and the history-save attempt. The lease is a nonblocking OS file lock in the session store's `.turn-locks/` directory, so cooperating agent API processes share it. Persistent empty lease files are intentional: deleting a held file can create a second lock inode. Process exit releases ownership; callers must not interpret that as proof that the previous execution had no effects. Different sessions stay independent; this is not a cross-session workspace/file-resource lease.
+
+Workspace symlink aliases and session-file aliases inside the same store share ownership. Session files resolving outside the store are rejected. A loaded header must identify the same reserved file. Existing JSONL data and its append-I/O lock remain unchanged; a turn lease is separate from that short write lock. Other session writers outside this API must opt into the lease to coordinate an entire turn; this is not an interlock against arbitrary filesystem edits.
+
+`history_persistence.status` is `saved` when the store's append operation acknowledged success, or `unconfirmed` with `error: "history_save_failed"` when that operation failed. The latter can include a partial write: it does **not** mean that no history bytes were stored. `saved` is the existing store's write acknowledgement, not a new power-loss/fsync guarantee.
+
+A history-save failure never replays the model/tools, changes a successful execution into a retryable HTTP500, or drops its returned output. Sync JSON and async callback include the receipt; SSE sends a separate `history_persistence` event before `[DONE]`. Consumers must read that event rather than stopping at `result`. The per-attempt `turn_id` correlates the SSE/session/receipt or ACK/callback; it is not an idempotency key, persistent job ledger or automatic resume instruction. Callback delivery retries resend the same payload, not the executed turn. An execution failure/panic callback reports unconfirmed persistence separately.
+
+After `unconfirmed`, a disconnected stream, or a lost response, reconcile the existing result and session before continuing. Do not rerun a prompt merely to repair history: tools may already have changed external state. This endpoint does not promise exactly-once execution or durable recovery after a server crash.
 
 ## Comparison with `/v1/chat/completions`
 
